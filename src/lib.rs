@@ -2,14 +2,15 @@
 //!
 //! This slice establishes: typed errors (`error`), an IPC transport over
 //! Unix-domain sockets (`ipc`), IPC message types (`ipc::messages`),
-//! platform-boundary abstractions (`platform`), and the supervisor/worker
-//! lifecycle (`supervisor`, `worker`) per ADR-0003 (Accepted).
-//!
-//! No HTTP, WebDAV methods, or lock service is implemented here (ADR-0004
-//! and ADR-0005 remain Proposed).
+//! platform-boundary abstractions (`platform`), supervisor/worker lifecycle
+//! (`supervisor`, `worker`), filesystem safety (`filesystem`), lock service
+//! (`lock_service`), and HTTP frontend (`frontend`).
 
 pub mod error;
+pub mod filesystem;
+pub mod frontend;
 pub mod ipc;
+pub mod lock_service;
 pub mod platform;
 pub mod supervisor;
 pub mod worker;

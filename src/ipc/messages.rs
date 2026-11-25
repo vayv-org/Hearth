@@ -30,6 +30,18 @@ pub enum MessageKind {
     Notification = 3,
     /// An error report.
     Error = 4,
+    /// Lock request (LOCK method) from worker to supervisor lock service.
+    LockRequest = 5,
+    /// Lock response from supervisor lock service to worker.
+    LockResponse = 6,
+    /// Unlock request (UNLOCK method) from worker to supervisor lock service.
+    UnlockRequest = 7,
+    /// Unlock response from supervisor lock service to worker.
+    UnlockResponse = 8,
+    /// Lock discovery request from worker to supervisor lock service.
+    LockDiscoveryRequest = 9,
+    /// Lock discovery response from supervisor lock service to worker.
+    LockDiscoveryResponse = 10,
 }
 
 impl From<MessageKind> for FrameKind {
@@ -47,6 +59,12 @@ impl TryFrom<FrameKind> for MessageKind {
             2 => Ok(MessageKind::Response),
             3 => Ok(MessageKind::Notification),
             4 => Ok(MessageKind::Error),
+            5 => Ok(MessageKind::LockRequest),
+            6 => Ok(MessageKind::LockResponse),
+            7 => Ok(MessageKind::UnlockRequest),
+            8 => Ok(MessageKind::UnlockResponse),
+            9 => Ok(MessageKind::LockDiscoveryRequest),
+            10 => Ok(MessageKind::LockDiscoveryResponse),
             _ => Err(Error::Validation(ValidationError::InvalidField {
                 field: "message kind",
                 reason: "unknown IPC message kind",
@@ -136,6 +154,208 @@ impl Response {
     }
 }
 
+// --- Lock types -------------------------------------------------------------
+
+/// Opaque lock token (RFC 4918 Section 6.5).
+///
+/// Tokens are unguessable identifiers used to reference a lock in UNLOCK,
+/// refresh, and lock discovery requests.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LockToken(pub String);
+
+impl LockToken {
+    /// Generate a new cryptographically random lock token.
+    pub fn new() -> Self {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let mut hasher = DefaultHasher::new();
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos().hash(&mut hasher);
+        std::thread::current().id().hash(&mut hasher);
+        let rand: u64 = rand::random();
+        rand.hash(&mut hasher);
+        LockToken(format!("opaquelocktoken:{:x}", hasher.finish()))
+    }
+}
+
+impl Default for LockToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Lock type per RFC 4918 Section 6.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum LockType {
+    /// Write lock (exclusive).
+    Write = 1,
+}
+
+impl TryFrom<u8> for LockType {
+    type Error = Error;
+
+    fn try_from(v: u8) -> Result<Self, Error> {
+        match v {
+            1 => Ok(LockType::Write),
+            _ => Err(Error::Validation(ValidationError::InvalidField {
+                field: "lock type",
+                reason: "unknown lock type",
+            })),
+        }
+    }
+}
+
+/// Lock scope per RFC 4918 Section 6.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum LockScope {
+    /// Exclusive lock - only the lock owner may access.
+    Exclusive = 1,
+    /// Shared lock - multiple owners may hold compatible locks.
+    Shared = 2,
+}
+
+impl TryFrom<u8> for LockScope {
+    type Error = Error;
+
+    fn try_from(v: u8) -> Result<Self, Error> {
+        match v {
+            1 => Ok(LockScope::Exclusive),
+            2 => Ok(LockScope::Shared),
+            _ => Err(Error::Validation(ValidationError::InvalidField {
+                field: "lock scope",
+                reason: "unknown lock scope",
+            })),
+        }
+    }
+}
+
+/// Lock depth per RFC 4918 Section 6.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum LockDepth {
+    /// Lock only the specified resource (Depth: 0).
+    Zero = 0,
+    /// Lock the resource and all its members recursively (Depth: infinity).
+    Infinity = 1,
+}
+
+impl TryFrom<u8> for LockDepth {
+    type Error = Error;
+
+    fn try_from(v: u8) -> Result<Self, Error> {
+        match v {
+            0 => Ok(LockDepth::Zero),
+            1 => Ok(LockDepth::Infinity),
+            _ => Err(Error::Validation(ValidationError::InvalidField {
+                field: "lock depth",
+                reason: "unknown lock depth",
+            })),
+        }
+    }
+}
+
+/// A WebDAV lock entry (RFC 4918 Section 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockInfo {
+    /// Opaque token identifying this lock.
+    pub token: LockToken,
+    /// The principal (OS uid) that owns this lock.
+    pub owner_uid: u32,
+    /// Lock type (write).
+    pub lock_type: LockType,
+    /// Lock scope (exclusive or shared).
+    pub lock_scope: LockScope,
+    /// Lock depth (zero or infinity).
+    pub depth: LockDepth,
+    /// Resource path this lock applies to (user-scoped).
+    pub path: String,
+    /// Lock timeout in seconds (0 = infinite per RFC 4918 Section 6.6).
+    pub timeout_seconds: u64,
+    /// Creation timestamp (seconds since epoch) for timeout enforcement.
+    pub created_at: u64,
+    /// Lock root (for depth-infinity locks, the collection path).
+    pub lock_root: String,
+}
+
+impl LockInfo {
+    /// Check if this lock has expired based on current time.
+    pub fn is_expired(&self, now: u64) -> bool {
+        if self.timeout_seconds == 0 {
+            return false; // Infinite timeout
+        }
+        now.saturating_sub(self.created_at) >= self.timeout_seconds
+    }
+
+    /// Check if this lock conflicts with another lock per RFC 4918 Section 9.10.5.
+    ///
+    /// Returns true if the two locks cannot coexist on the same resource.
+    pub fn conflicts_with(&self, other: &LockInfo) -> bool {
+        // Different owners: check compatibility matrix
+        if self.owner_uid != other.owner_uid {
+            return self.conflicts_with_other_owner(other);
+        }
+        // Same owner: shared locks are compatible, exclusive conflicts with everything
+        match (self.lock_scope, other.lock_scope) {
+            (LockScope::Exclusive, _) | (_, LockScope::Exclusive) => true,
+            (LockScope::Shared, LockScope::Shared) => false,
+        }
+    }
+
+    /// Compatibility check for locks with different owners (RFC 4918 Section 9.10.5).
+    fn conflicts_with_other_owner(&self, other: &LockInfo) -> bool {
+        match (self.lock_scope, other.lock_scope) {
+            // Exclusive conflicts with everything
+            (LockScope::Exclusive, _) | (_, LockScope::Exclusive) => true,
+            // Shared vs Shared: compatible
+            (LockScope::Shared, LockScope::Shared) => false,
+        }
+    }
+
+    /// Check if this lock covers a given path (for depth-infinity locks).
+    pub fn covers_path(&self, path: &str) -> bool {
+        if self.depth == LockDepth::Zero {
+            return self.path == path;
+        }
+        // Depth infinity: lock covers the lock_root and all its members
+        if path == self.lock_root {
+            return true;
+        }
+        // Check if path is a descendant of lock_root
+        let root = if self.lock_root.ends_with('/') {
+            &self.lock_root
+        } else {
+            &format!("{}/", self.lock_root)
+        };
+        path.starts_with(root)
+    }
+}
+
+/// Lock compatibility matrix entry (RFC 4918 Section 9.10.5).
+///
+/// This is a static reference for the compatibility table:
+/// - Exclusive vs Exclusive: Conflict
+/// - Exclusive vs Shared: Conflict
+/// - Shared vs Exclusive: Conflict
+/// - Shared vs Shared: Compatible
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockCompatibility {
+    Compatible,
+    Conflict,
+}
+
+impl LockCompatibility {
+    /// Check compatibility between two lock scopes.
+    pub fn check(scope1: LockScope, scope2: LockScope) -> Self {
+        match (scope1, scope2) {
+            (LockScope::Exclusive, _) | (_, LockScope::Exclusive) => LockCompatibility::Conflict,
+            (LockScope::Shared, LockScope::Shared) => LockCompatibility::Compatible,
+        }
+    }
+}
+
 // --- Notification -----------------------------------------------------------
 
 /// A notification from a worker to the supervisor/frontend.
@@ -167,6 +387,204 @@ impl Notification {
             }));
         }
         decode_notification(&frame.payload)
+    }
+}
+
+// --- Lock Request/Response --------------------------------------------------
+
+/// Lock request from worker to supervisor lock service (RFC 4918 Section 9.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockRequest {
+    /// Correlation ID for the response.
+    pub correlation_id: FrameId,
+    /// The authenticated principal (OS uid) requesting the lock.
+    pub owner_uid: u32,
+    /// Resource path to lock (user-scoped).
+    pub path: String,
+    /// Lock type (write).
+    pub lock_type: LockType,
+    /// Lock scope (exclusive or shared).
+    pub lock_scope: LockScope,
+    /// Lock depth (zero or infinity).
+    pub depth: LockDepth,
+    /// Requested timeout in seconds (0 = infinite).
+    pub timeout_seconds: u64,
+    /// Lock root for depth-infinity locks (the collection path).
+    pub lock_root: String,
+}
+
+impl LockRequest {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_lock_request(&self, &mut payload)?;
+        Frame::new(MessageKind::LockRequest.into(), self.correlation_id, payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::LockRequest {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected LockRequest",
+            }));
+        }
+        decode_lock_request(&frame.payload, frame.correlation_id)
+    }
+}
+
+/// Lock response from supervisor lock service to worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockResponse {
+    /// Correlation ID matching the request.
+    pub correlation_id: FrameId,
+    /// HTTP status code (200, 201, 409, 423, etc.).
+    pub status_code: u16,
+    /// The lock info if successful.
+    pub lock_info: Option<LockInfo>,
+    /// Error message if failed.
+    pub error_message: Option<String>,
+}
+
+impl LockResponse {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_lock_response(&self, &mut payload)?;
+        Frame::new(MessageKind::LockResponse.into(), self.correlation_id, payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::LockResponse {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected LockResponse",
+            }));
+        }
+        decode_lock_response(&frame.payload, frame.correlation_id)
+    }
+}
+
+/// Unlock request from worker to supervisor lock service (RFC 4918 Section 9.11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlockRequest {
+    /// Correlation ID for the response.
+    pub correlation_id: FrameId,
+    /// The authenticated principal (OS uid) requesting the unlock.
+    pub owner_uid: u32,
+    /// Lock token to release.
+    pub token: LockToken,
+}
+
+impl UnlockRequest {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_unlock_request(&self, &mut payload)?;
+        Frame::new(MessageKind::UnlockRequest.into(), self.correlation_id, payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::UnlockRequest {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected UnlockRequest",
+            }));
+        }
+        decode_unlock_request(&frame.payload, frame.correlation_id)
+    }
+}
+
+/// Unlock response from supervisor lock service to worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlockResponse {
+    /// Correlation ID matching the request.
+    pub correlation_id: FrameId,
+    /// HTTP status code (204, 403, 404, 409, etc.).
+    pub status_code: u16,
+    /// Error message if failed.
+    pub error_message: Option<String>,
+}
+
+impl UnlockResponse {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_unlock_response(&self, &mut payload)?;
+        Frame::new(MessageKind::UnlockResponse.into(), self.correlation_id, payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::UnlockResponse {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected UnlockResponse",
+            }));
+        }
+        decode_unlock_response(&frame.payload, frame.correlation_id)
+    }
+}
+
+/// Lock discovery request from worker to supervisor lock service (RFC 4918 Section 9.10.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockDiscoveryRequest {
+    /// Correlation ID for the response.
+    pub correlation_id: FrameId,
+    /// The authenticated principal (OS uid) requesting discovery.
+    pub owner_uid: u32,
+    /// Resource path to discover locks for.
+    pub path: String,
+    /// Whether to include locks from all users (privileged) or only own locks.
+    pub include_all_users: bool,
+}
+
+impl LockDiscoveryRequest {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_lock_discovery_request(&self, &mut payload)?;
+        Frame::new(MessageKind::LockDiscoveryRequest.into(), self.correlation_id, payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::LockDiscoveryRequest {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected LockDiscoveryRequest",
+            }));
+        }
+        decode_lock_discovery_request(&frame.payload, frame.correlation_id)
+    }
+}
+
+/// Lock discovery response from supervisor lock service to worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockDiscoveryResponse {
+    /// Correlation ID matching the request.
+    pub correlation_id: FrameId,
+    /// HTTP status code (200, 404, etc.).
+    pub status_code: u16,
+    /// List of locks matching the discovery request.
+    pub locks: Vec<LockInfo>,
+    /// Error message if failed.
+    pub error_message: Option<String>,
+}
+
+impl LockDiscoveryResponse {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_lock_discovery_response(&self, &mut payload)?;
+        Frame::new(MessageKind::LockDiscoveryResponse.into(), self.correlation_id, payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::LockDiscoveryResponse {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected LockDiscoveryResponse",
+            }));
+        }
+        decode_lock_discovery_response(&frame.payload, frame.correlation_id)
     }
 }
 
@@ -403,6 +821,280 @@ fn decode_notification(bytes: &[u8]) -> Result<Notification, Error> {
             reason: "unknown notification tag",
         })),
     }
+}
+
+// --- Lock wire encoding -----------------------------------------------------
+
+fn encode_lock_token(buf: &mut Vec<u8>, token: &LockToken) {
+    write_bytes(buf, token.0.as_bytes());
+}
+
+fn decode_lock_token(bytes: &[u8], pos: &mut usize) -> Result<LockToken, Error> {
+    let b = read_bytes(bytes, pos)?;
+    let s = String::from_utf8(b).map_err(|_| {
+        Error::Validation(ValidationError::InvalidField {
+            field: "lock token",
+            reason: "not valid UTF-8",
+        })
+    })?;
+    Ok(LockToken(s))
+}
+
+fn encode_lock_info(buf: &mut Vec<u8>, info: &LockInfo) -> Result<(), Error> {
+    encode_lock_token(buf, &info.token);
+    write_u32(buf, info.owner_uid);
+    write_u8(buf, info.lock_type as u8);
+    write_u8(buf, info.lock_scope as u8);
+    write_u8(buf, info.depth as u8);
+    write_bytes(buf, info.path.as_bytes());
+    write_u64(buf, info.timeout_seconds);
+    write_u64(buf, info.created_at);
+    write_bytes(buf, info.lock_root.as_bytes());
+    Ok(())
+}
+
+fn decode_lock_info(bytes: &[u8], pos: &mut usize) -> Result<LockInfo, Error> {
+    let token = decode_lock_token(bytes, pos)?;
+    let owner_uid = read_u32(bytes, pos)?;
+    let lock_type = LockType::try_from(read_u8(bytes, pos)?)?;
+    let lock_scope = LockScope::try_from(read_u8(bytes, pos)?)?;
+    let depth = LockDepth::try_from(read_u8(bytes, pos)?)?;
+    let path = read_string(bytes, pos, 4096, "lock path")?;
+    let timeout_seconds = read_u64(bytes, pos)?;
+    let created_at = read_u64(bytes, pos)?;
+    let lock_root = read_string(bytes, pos, 4096, "lock root")?;
+    Ok(LockInfo {
+        token,
+        owner_uid,
+        lock_type,
+        lock_scope,
+        depth,
+        path,
+        timeout_seconds,
+        created_at,
+        lock_root,
+    })
+}
+
+fn write_u8(buf: &mut Vec<u8>, v: u8) {
+    buf.push(v);
+}
+
+fn read_u8(bytes: &[u8], pos: &mut usize) -> Result<u8, Error> {
+    if *pos >= bytes.len() {
+        return Err(Error::Framing(
+            crate::error::IpcFramingError::TruncatedPayload {
+                expected: (*pos + 1) as u32,
+                got: (bytes.len() - *pos) as u32,
+            },
+        ));
+    }
+    let v = bytes[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+fn encode_lock_request(req: &LockRequest, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u64(buf, req.correlation_id.0);
+    write_u32(buf, req.owner_uid);
+    write_bytes(buf, req.path.as_bytes());
+    write_u8(buf, req.lock_type as u8);
+    write_u8(buf, req.lock_scope as u8);
+    write_u8(buf, req.depth as u8);
+    write_u64(buf, req.timeout_seconds);
+    write_bytes(buf, req.lock_root.as_bytes());
+    Ok(())
+}
+
+fn decode_lock_request(bytes: &[u8], correlation_id: FrameId) -> Result<LockRequest, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let owner_uid = read_u32(bytes, &mut pos)?;
+    let path = read_string(bytes, &mut pos, 4096, "lock path")?;
+    let lock_type = LockType::try_from(read_u8(bytes, &mut pos)?)?;
+    let lock_scope = LockScope::try_from(read_u8(bytes, &mut pos)?)?;
+    let depth = LockDepth::try_from(read_u8(bytes, &mut pos)?)?;
+    let timeout_seconds = read_u64(bytes, &mut pos)?;
+    let lock_root = read_string(bytes, &mut pos, 4096, "lock root")?;
+    Ok(LockRequest {
+        correlation_id,
+        owner_uid,
+        path,
+        lock_type,
+        lock_scope,
+        depth,
+        timeout_seconds,
+        lock_root,
+    })
+}
+
+fn encode_lock_response(resp: &LockResponse, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u64(buf, resp.correlation_id.0);
+    write_u16(buf, resp.status_code);
+    if let Some(lock_info) = &resp.lock_info {
+        buf.push(1);
+        encode_lock_info(buf, lock_info)?;
+    } else {
+        buf.push(0);
+    }
+    if let Some(msg) = &resp.error_message {
+        write_bytes(buf, msg.as_bytes());
+    } else {
+        write_u32(buf, 0);
+    }
+    Ok(())
+}
+
+fn decode_lock_response(bytes: &[u8], correlation_id: FrameId) -> Result<LockResponse, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let status_code = read_u16(bytes, &mut pos)?;
+    let has_lock_info = read_u8(bytes, &mut pos)? != 0;
+    let lock_info = if has_lock_info {
+        Some(decode_lock_info(bytes, &mut pos)?)
+    } else {
+        None
+    };
+    let error_message = {
+        let b = read_bytes(bytes, &mut pos)?;
+        if b.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8(b).map_err(|_| {
+                Error::Validation(ValidationError::InvalidField {
+                    field: "error message",
+                    reason: "not valid UTF-8",
+                })
+            })?)
+        }
+    };
+    Ok(LockResponse {
+        correlation_id,
+        status_code,
+        lock_info,
+        error_message,
+    })
+}
+
+fn encode_unlock_request(req: &UnlockRequest, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u64(buf, req.correlation_id.0);
+    write_u32(buf, req.owner_uid);
+    encode_lock_token(buf, &req.token);
+    Ok(())
+}
+
+fn decode_unlock_request(bytes: &[u8], correlation_id: FrameId) -> Result<UnlockRequest, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let owner_uid = read_u32(bytes, &mut pos)?;
+    let token = decode_lock_token(bytes, &mut pos)?;
+    Ok(UnlockRequest {
+        correlation_id,
+        owner_uid,
+        token,
+    })
+}
+
+fn encode_unlock_response(resp: &UnlockResponse, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u64(buf, resp.correlation_id.0);
+    write_u16(buf, resp.status_code);
+    if let Some(msg) = &resp.error_message {
+        write_bytes(buf, msg.as_bytes());
+    } else {
+        write_u32(buf, 0);
+    }
+    Ok(())
+}
+
+fn decode_unlock_response(bytes: &[u8], correlation_id: FrameId) -> Result<UnlockResponse, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let status_code = read_u16(bytes, &mut pos)?;
+    let error_message = {
+        let b = read_bytes(bytes, &mut pos)?;
+        if b.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8(b).map_err(|_| {
+                Error::Validation(ValidationError::InvalidField {
+                    field: "error message",
+                    reason: "not valid UTF-8",
+                })
+            })?)
+        }
+    };
+    Ok(UnlockResponse {
+        correlation_id,
+        status_code,
+        error_message,
+    })
+}
+
+fn encode_lock_discovery_request(req: &LockDiscoveryRequest, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u64(buf, req.correlation_id.0);
+    write_u32(buf, req.owner_uid);
+    write_bytes(buf, req.path.as_bytes());
+    buf.push(if req.include_all_users { 1 } else { 0 });
+    Ok(())
+}
+
+fn decode_lock_discovery_request(bytes: &[u8], correlation_id: FrameId) -> Result<LockDiscoveryRequest, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let owner_uid = read_u32(bytes, &mut pos)?;
+    let path = read_string(bytes, &mut pos, 4096, "lock discovery path")?;
+    let include_all_users = read_u8(bytes, &mut pos)? != 0;
+    Ok(LockDiscoveryRequest {
+        correlation_id,
+        owner_uid,
+        path,
+        include_all_users,
+    })
+}
+
+fn encode_lock_discovery_response(resp: &LockDiscoveryResponse, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u64(buf, resp.correlation_id.0);
+    write_u16(buf, resp.status_code);
+    write_u16(buf, resp.locks.len() as u16);
+    for lock in &resp.locks {
+        encode_lock_info(buf, lock)?;
+    }
+    if let Some(msg) = &resp.error_message {
+        write_bytes(buf, msg.as_bytes());
+    } else {
+        write_u32(buf, 0);
+    }
+    Ok(())
+}
+
+fn decode_lock_discovery_response(bytes: &[u8], correlation_id: FrameId) -> Result<LockDiscoveryResponse, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let status_code = read_u16(bytes, &mut pos)?;
+    let count = read_u16(bytes, &mut pos)? as usize;
+    let mut locks = Vec::with_capacity(count);
+    for _ in 0..count {
+        locks.push(decode_lock_info(bytes, &mut pos)?);
+    }
+    let error_message = {
+        let b = read_bytes(bytes, &mut pos)?;
+        if b.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8(b).map_err(|_| {
+                Error::Validation(ValidationError::InvalidField {
+                    field: "error message",
+                    reason: "not valid UTF-8",
+                })
+            })?)
+        }
+    };
+    Ok(LockDiscoveryResponse {
+        correlation_id,
+        status_code,
+        locks,
+        error_message,
+    })
 }
 
 // --- SocketPath convenience -------------------------------------------------

@@ -11,7 +11,11 @@
 pub mod messages;
 mod transport;
 
-pub use messages::{MessageKind, Notification, Request, Response};
+pub use messages::{
+    LockCompatibility, LockDepth, LockDiscoveryRequest, LockDiscoveryResponse, LockInfo,
+    LockRequest, LockResponse, LockScope, LockToken, LockType, MessageKind, Notification,
+    Request, Response, UnlockRequest, UnlockResponse,
+};
 pub use transport::{IpcConnection, IpcListener};
 
 use crate::error::{Error, IpcFramingError, ResourceLimitError, ValidationError};

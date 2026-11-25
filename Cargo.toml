@@ -11,3 +11,11 @@ edition = "2024"
 # bindings: no async runtime, serialization library, HTTP framework, or
 # persistence engine is introduced.
 libc = "0.2"
+
+# `rand` provides cryptographically secure random number generation for
+# lock token creation (RFC 4918 Section 6.5 requires opaque, unguessable tokens).
+rand = { version = "0.8", features = ["std"] }
+
+[dev-dependencies]
+# `tempfile` provides temporary directories for tests.
+tempfile = "3.8"
