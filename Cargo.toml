@@ -1,0 +1,13 @@
+[package]
+name = "hearth"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# `libc` provides correct FFI types and constants for the platform adapters
+# (Linux `SO_PEERCRED` now, OpenBSD `getpeereid` later). It is the standard,
+# widely-audited crate for this purpose and avoids hand-written FFI signatures
+# that would be error-prone across targets. It only supplies constants/FFI
+# bindings: no async runtime, serialization library, HTTP framework, or
+# persistence engine is introduced.
+libc = "0.2"
