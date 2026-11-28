@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use crate::error::{Error, IpcFramingError, PlatformError};
-use crate::ipc::{Frame, HEADER_LEN, PROTOCOL_VERSION, SocketPath};
+use crate::ipc::{BodyAck, BodyCancel, BodyChunkRequest, BodyChunkResponse, Frame, HEADER_LEN, PROTOCOL_VERSION, SocketPath};
 
 // ADR-0002 Accepted: Unix-domain sockets for local IPC. Stream sockets require
 // explicit framing, which is provided by [`crate::ipc::Frame`].
@@ -112,5 +112,55 @@ impl IpcConnection {
             correlation_id,
             payload,
         })
+    }
+
+    // --- ADR-0006: Streaming body support ------------------------------------
+
+    /// Send a body chunk frame.
+    pub fn send_body_chunk_request(&mut self, chunk: BodyChunkRequest) -> Result<(), Error> {
+        let frame = chunk.into_frame()?;
+        self.send_frame(&frame)
+    }
+
+    /// Receive a body chunk request frame.
+    pub fn recv_body_chunk_request(&mut self) -> Result<BodyChunkRequest, Error> {
+        let frame = self.recv_frame()?;
+        BodyChunkRequest::from_frame(&frame)
+    }
+
+    /// Send a body chunk response frame.
+    pub fn send_body_chunk_response(&mut self, chunk: BodyChunkResponse) -> Result<(), Error> {
+        let frame = chunk.into_frame()?;
+        self.send_frame(&frame)
+    }
+
+    /// Receive a body chunk response frame.
+    pub fn recv_body_chunk_response(&mut self) -> Result<BodyChunkResponse, Error> {
+        let frame = self.recv_frame()?;
+        BodyChunkResponse::from_frame(&frame)
+    }
+
+    /// Send a body acknowledgment frame.
+    pub fn send_body_ack(&mut self, ack: BodyAck) -> Result<(), Error> {
+        let frame = ack.into_frame()?;
+        self.send_frame(&frame)
+    }
+
+    /// Receive a body acknowledgment frame.
+    pub fn recv_body_ack(&mut self) -> Result<BodyAck, Error> {
+        let frame = self.recv_frame()?;
+        BodyAck::from_frame(&frame)
+    }
+
+    /// Send a body cancellation frame.
+    pub fn send_body_cancel(&mut self, cancel: BodyCancel) -> Result<(), Error> {
+        let frame = cancel.into_frame()?;
+        self.send_frame(&frame)
+    }
+
+    /// Receive a body cancellation frame.
+    pub fn recv_body_cancel(&mut self) -> Result<BodyCancel, Error> {
+        let frame = self.recv_frame()?;
+        BodyCancel::from_frame(&frame)
     }
 }

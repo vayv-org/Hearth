@@ -2,13 +2,25 @@
 //!
 //! OS-specific process, credential, socket, and sandbox operations live behind
 //! these traits. Concrete implementations are provided per target operating
-//! system (Linux only, clearly marked). OpenBSD `pledge`/`unveil`/`chroot`
-//! are future adapter points behind the same traits.
+//! system. Linux and OpenBSD are supported.
 //!
 //! No `std::os::unix` type appears in this module's public API.
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+
+#[cfg(target_os = "linux")]
+pub mod linux_sandbox;
+
+#[cfg(target_os = "openbsd")]
+pub mod openbsd;
+
+// Re-export sandbox types for the current target.
+#[cfg(target_os = "openbsd")]
+pub use openbsd::{OpenBSDSupervisorSandbox, OpenBSDWorkerSandbox};
+
+#[cfg(target_os = "linux")]
+pub use linux_sandbox::LinuxWorkerSandbox;
 
 use crate::error::Error;
 use std::ffi::OsStr;
@@ -50,9 +62,9 @@ pub trait SocketPeer {
 /// Spawns a worker process under a target operating-system identity.
 ///
 /// The supervisor is the sole spawner (ADR-0003 direction). This trait is the
-/// platform boundary through which that happens; credential-based spawning is
-/// not yet implemented on any target (the Linux implementation returns
-/// `NotSupported`).
+/// platform boundary through which that happens. Both Linux and OpenBSD
+/// implementations perform credential transitions (initgroups/setgid/setuid)
+/// in a pre-exec hook.
 pub trait ProcessSpawner {
     fn spawn_worker(
         &self,
@@ -61,5 +73,6 @@ pub trait ProcessSpawner {
         supplementary_gids: &[PeerGid],
         executable: &Path,
         args: &[&OsStr],
+        env: &[(&OsStr, &OsStr)],
     ) -> Result<std::process::Child, Error>;
 }

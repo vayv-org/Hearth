@@ -1,13 +1,13 @@
 # ADR-0004: Supervisor-embedded Lock Service
 
-- **Status:** Proposed
-- **Date:** 2026-11-13
+- **Status:** Accepted
+- **Date:** 2026-11-26
 - **Decision owners:** Project owner
-- **Related:** ADR-0001, ADR-0002, ADR-0003; RFC 4918; docs/architecture/overview.md
+- **Related:** ADR-0001, ADR-0002, ADR-0003, ADR-0005; RFC 4918; docs/architecture/overview.md; docs/architecture/worker-lifecycle.md
 
 ## Context
 
-WebDAV lock state must outlive a worker process (AGENTS.md rule 7; overview.md). A logical Lock Manager is required, but whether it is a separate process, a supervisor subsystem, or a shared service is Open (overview.md). This ADR decides where lock state lives and how it survives worker termination.
+WebDAV lock state must outlive a worker process (AGENTS.md rule 7; overview.md). A logical Lock Manager is required, but whether it is a separate process, a supervisor subsystem, or a shared service was Open (overview.md). This ADR decides where lock state lives and how it survives worker termination.
 
 ## Decision drivers
 
@@ -19,7 +19,7 @@ WebDAV lock state must outlive a worker process (AGENTS.md rule 7; overview.md).
 
 ## Options considered
 
-### Option A: Lock service embedded in the Supervisor process (in-memory + WAL/file persistence) (RECOMMENDED)
+### Option A: Lock service embedded in the Supervisor process (in-memory + WAL/file persistence) (SELECTED)
 
 Benefits:
 - Smallest architecture: no new process, no extra IPC trust boundary.
@@ -57,7 +57,19 @@ Costs and risks:
 
 ## Decision
 
-Pending (Status: Proposed). Recommendation: Option A — lock service embedded in the Supervisor process, with in-memory lock state plus a write-ahead log / append-only file for persistence across supervisor restarts.
+Lock service is embedded in the Supervisor process, with in-memory lock state plus a write-ahead log (WAL) / append-only file for persistence across supervisor restarts.
+
+Implementation notes (not ADR scope but recorded for traceability):
+- `supervisor::LockService` owns `Mutex<HashMap<String, Vec<LockInfo>>>` and a WAL at `<runtime_dir>/wal/locks.wal`.
+- WAL entries are JSON lines: `{"type":"lock",...}` and `{"type":"unlock","token":"..."}`.
+- On startup, `LockService::recover()` replays the WAL to rebuild in-memory state.
+- `lock()` writes WAL entry **before** acknowledging (fsync is a follow-up durability decision).
+- `unlock()` writes WAL entry after removal from memory.
+- Expired locks are cleaned up periodically; expired lock removal is **not** written to WAL to avoid bloat (they simply don't recover on next startup).
+- Lock compatibility follows RFC 4918 Section 9.10.5: Exclusive conflicts with everything; Shared vs Shared is compatible.
+- Depth-infinity locks on collections cover descendants (RFC 4918 Section 6.1 statement 4).
+- Lock tokens are opaque, unguessable identifiers (RFC 4918 Section 6.5).
+- Lock timeout enforcement (RFC 4918 Section 6.6) is independent of worker lifetime.
 
 ## Consequences
 
@@ -90,5 +102,5 @@ Pending (Status: Proposed). Recommendation: Option A — lock service embedded i
 
 ## Follow-up
 
-- [ ] WAL/file format and fsync durability policy to be specified in implementation; not an ADR.
+- [ ] WAL `fsync` durability policy: whether to fsync on every lock/unlock or batch; to be specified in implementation.
 - [ ] Options B/C revisited only if lock throughput or supervisor stability requires decoupling; would supersede this ADR.

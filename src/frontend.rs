@@ -9,13 +9,15 @@
 //! protocol-first and dependency-minimal for the foundation slice.
 
 use crate::error::{Error, ValidationError, ResourceLimitError};
-use crate::ipc::SocketPath;
-use crate::lock_service::LockManager;
+use crate::ipc::{ForwardRequest, ForwardResponse, IpcConnection, Request, Response, SocketPath};
+use crate::platform::{PeerCredentials, PeerPid, PeerGid, PeerUid, SocketPeer};
+use crate::supervisor::Supervisor;
 use std::collections::BTreeMap;
+use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::str;
 
 // --- Constants --------------------------------------------------------------
 
@@ -252,7 +254,98 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_body: usize) -> Result<Vec<
     Ok(body)
 }
 
-// --- Frontend (stub - not fully implemented yet) ---------------------------------
+// --- Simple authentication --------------------------------------------------
+
+/// Extract authenticated principal from request.
+/// For now, uses a simple header; replace with real auth (Basic, Bearer, etc.) later.
+fn authenticate_request(req: &HttpRequest) -> Result<PeerCredentials, Error> {
+    // HTTP Basic Authentication (RFC 7617)
+    if let Some(auth_header) = req.headers.get("authorization") {
+        if let Some(encoded) = auth_header.strip_prefix("Basic ") {
+            // Decode base64
+            let decoded = base64_decode(encoded).ok_or_else(|| Error::Validation(ValidationError::InvalidField {
+                field: "authorization",
+                reason: "invalid base64",
+            }))?;
+            // Split username:password
+            if let Some((username, _password)) = decoded.split_once(':') {
+                // For now, username is the numeric uid
+                // In production, this would look up the user in a user database
+                let uid: u32 = username.parse().map_err(|_| Error::Validation(ValidationError::InvalidField {
+                    field: "authorization",
+                    reason: "username must be numeric uid",
+                }))?;
+                return Ok(PeerCredentials {
+                    uid: PeerUid(uid),
+                    pid: PeerPid(0),
+                    gid: PeerGid(uid),
+                });
+            }
+        }
+        return Err(Error::Validation(ValidationError::InvalidField {
+            field: "authorization",
+            reason: "malformed basic auth",
+        }));
+    }
+
+    // Fallback: X-Forwarded-User for testing behind reverse proxy
+    if let Some(user_header) = req.headers.get("x-forwarded-user") {
+        let uid: u32 = user_header.parse().map_err(|_| Error::Validation(ValidationError::InvalidField {
+            field: "x-forwarded-user",
+            reason: "must be a valid uid",
+        }))?;
+        return Ok(PeerCredentials {
+            uid: PeerUid(uid),
+            pid: PeerPid(0),
+            gid: PeerGid(uid),
+        });
+    }
+
+    // Default to a test user for development (only if HEARTH_DEV_AUTH is set)
+    if env::var("HEARTH_DEV_AUTH").is_ok() {
+        return Ok(PeerCredentials {
+            uid: PeerUid(1000),
+            pid: PeerPid(0),
+            gid: PeerGid(1000),
+        });
+    }
+
+    Err(Error::Validation(ValidationError::InvalidField {
+        field: "authorization",
+        reason: "missing authentication",
+    }))
+}
+
+/// Minimal base64 decode (standard alphabet, no padding required)
+fn base64_decode(s: &str) -> Option<String> {
+    use std::collections::HashMap;
+    let alphabet: HashMap<char, u8> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        .chars()
+        .enumerate()
+        .map(|(i, c)| (c, i as u8))
+        .collect();
+
+    let mut bits = 0u32;
+    let mut bit_count = 0;
+    let mut out = Vec::new();
+
+    for ch in s.chars() {
+        if ch == '=' {
+            break; // padding
+        }
+        let val = alphabet.get(&ch).copied()?;
+        bits = (bits << 6) | val as u32;
+        bit_count += 6;
+        if bit_count >= 8 {
+            bit_count -= 8;
+            out.push((bits >> bit_count) as u8);
+        }
+    }
+
+    String::from_utf8(out).ok()
+}
+
+// --- Frontend ---------------------------------------------------------------
 
 /// Configuration for the HTTP frontend.
 #[derive(Debug, Clone)]
@@ -274,11 +367,11 @@ impl Default for FrontendConfig {
     }
 }
 
-/// The HTTP frontend server (stub).
+/// The HTTP frontend server.
 pub struct Frontend {
     config: FrontendConfig,
     listener: TcpListener,
-    lock_manager: LockManager,
+    supervisor: Supervisor,
 }
 
 impl Frontend {
@@ -287,19 +380,34 @@ impl Frontend {
         let listener = TcpListener::bind(config.listen_addr).map_err(Error::Io)?;
         listener.set_nonblocking(false).map_err(Error::Io)?;
 
+        // Create supervisor with the same runtime directory as the supervisor socket.
+        let runtime_dir = config.supervisor_socket.as_path().parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("/run/hearth"));
+        let supervisor = Supervisor::new(
+            Box::new(crate::platform::linux::LinuxProcessSpawner::new(
+                config.worker_root.clone(),
+                runtime_dir.clone(),
+            )),
+            runtime_dir,
+            config.worker_root.clone(),
+        );
+
         Ok(Self {
             config,
             listener,
-            lock_manager: LockManager::new(),
+            supervisor,
         })
     }
 
-    /// Run the frontend loop (stub - returns Not Implemented for all requests).
+    /// Run the frontend loop.
     pub fn run(&mut self) -> Result<(), Error> {
         loop {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
-                    let _ = self.handle_connection(stream);
+                    if let Err(e) = self.handle_connection(stream) {
+                        eprintln!("Connection error: {e}");
+                    }
                 }
                 Err(e) => {
                     eprintln!("Accept error: {e}");
@@ -320,9 +428,79 @@ impl Frontend {
             }
         };
 
-        // Stub: return 501 for all requests
-        let resp = HttpResponse::new(501).with_body(b"Not Implemented".to_vec());
-        resp.write_to(&mut stream)?;
+        // Authenticate request to get principal
+        let credentials = authenticate_request(&http_req)?;
+
+        // Build IPC request
+        let corr_id = self.supervisor.next_correlation_id();
+        let ipc_req = Request {
+            correlation_id: corr_id,
+            principal_uid: credentials.uid.0,
+            method: http_req.method,
+            path: http_req.path,
+            headers: http_req.headers,
+            body: http_req.body,
+        };
+
+        // Encode request frame
+        let request_frame = ipc_req.into_frame()?;
+
+        // Create ForwardRequest to supervisor
+        let forward_req = ForwardRequest {
+            correlation_id: corr_id,
+            target_uid: credentials.uid.0,
+            flags: 0,
+            request_payload: request_frame.payload,
+        };
+
+        // Connect to supervisor socket
+        let supervisor_stream = UnixStream::connect(self.config.supervisor_socket.as_path()).map_err(Error::Io)?;
+
+        // Verify peer is the supervisor (should be root)
+        let peer_creds = supervisor_stream.peer_credentials()?;
+        if peer_creds.uid.0 != 0 {
+            let resp = HttpResponse::new(502).with_body(b"Supervisor identity mismatch".to_vec());
+            resp.write_to(&mut stream)?;
+            return Ok(());
+        }
+
+        let mut ipc = IpcConnection::new(supervisor_stream);
+
+        // Send ForwardRequest to supervisor
+        let forward_frame = forward_req.into_frame()?;
+        ipc.send_frame(&forward_frame)?;
+
+        // Receive ForwardResponse from supervisor
+        let resp_frame = ipc.recv_frame()?;
+        let forward_resp = ForwardResponse::from_frame(&resp_frame)?;
+
+        // Check supervisor response status
+        let http_resp = match forward_resp.status {
+            0 => {
+                // OK - decode worker response
+                let ipc_resp = Response::from_frame(&crate::ipc::Frame {
+                    version: crate::ipc::PROTOCOL_VERSION,
+                    kind: crate::ipc::FrameKind(crate::ipc::MessageKind::Response as u8),
+                    flags: forward_resp.flags,
+                    correlation_id: forward_resp.correlation_id,
+                    payload: forward_resp.response_payload,
+                })?;
+
+                let mut http_resp = HttpResponse::new(ipc_resp.status_code);
+                for (name, value) in ipc_resp.headers {
+                    http_resp = http_resp.with_header(&name, &value);
+                }
+                http_resp.body = ipc_resp.body;
+                http_resp
+            }
+            1 => HttpResponse::new(502).with_body(b"Worker not found".to_vec()), // WorkerNotFound
+            2 => HttpResponse::new(503).with_body(b"Worker busy".to_vec()), // WorkerBusy
+            3 => HttpResponse::new(504).with_body(b"Request timeout".to_vec()), // Timeout
+            4 => HttpResponse::new(502).with_body(b"Worker crashed".to_vec()), // WorkerCrashed
+            _ => HttpResponse::new(500).with_body(b"Supervisor error".to_vec()),
+        };
+
+        http_resp.write_to(&mut stream)?;
 
         Ok(())
     }

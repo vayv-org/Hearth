@@ -42,6 +42,24 @@ pub enum MessageKind {
     LockDiscoveryRequest = 9,
     /// Lock discovery response from supervisor lock service to worker.
     LockDiscoveryResponse = 10,
+
+    // --- ADR-0006: Streaming body frames ---
+    /// Request body chunk (frontend→supervisor→worker).
+    BodyChunkRequest = 11,
+    /// Response body chunk (worker→supervisor→frontend).
+    BodyChunkResponse = 12,
+    /// Body chunk acknowledgment (flow control).
+    BodyAck = 13,
+    /// Cancel in-flight body transfer.
+    BodyCancel = 14,
+
+    // --- ADR-0007 / ADR-0014: Supervisor request proxy ---
+    /// Forward WebDAV request from frontend to supervisor (for worker routing).
+    ForwardRequest = 15,
+    /// Forward worker response from supervisor to frontend.
+    ForwardResponse = 16,
+    /// Worker lifecycle event notification from supervisor to frontend.
+    WorkerEvent = 17,
 }
 
 impl From<MessageKind> for FrameKind {
@@ -65,6 +83,13 @@ impl TryFrom<FrameKind> for MessageKind {
             8 => Ok(MessageKind::UnlockResponse),
             9 => Ok(MessageKind::LockDiscoveryRequest),
             10 => Ok(MessageKind::LockDiscoveryResponse),
+            11 => Ok(MessageKind::BodyChunkRequest),
+            12 => Ok(MessageKind::BodyChunkResponse),
+            13 => Ok(MessageKind::BodyAck),
+            14 => Ok(MessageKind::BodyCancel),
+            15 => Ok(MessageKind::ForwardRequest),
+            16 => Ok(MessageKind::ForwardResponse),
+            17 => Ok(MessageKind::WorkerEvent),
             _ => Err(Error::Validation(ValidationError::InvalidField {
                 field: "message kind",
                 reason: "unknown IPC message kind",
@@ -588,6 +613,252 @@ impl LockDiscoveryResponse {
     }
 }
 
+// --- ADR-0006: Streaming body frames ----------------------------------------
+
+/// Request body chunk (frontend→supervisor→worker).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyChunkRequest {
+    /// Correlation ID matching the original request.
+    pub correlation_id: FrameId,
+    /// Chunk sequence number (0-based).
+    pub sequence: u32,
+    /// True if this is the last chunk.
+    pub is_last: bool,
+    /// Chunk payload.
+    pub payload: Vec<u8>,
+}
+
+impl BodyChunkRequest {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_body_chunk_request(&self, &mut payload)?;
+        Frame::new(MessageKind::BodyChunkRequest.into(), self.correlation_id, payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::BodyChunkRequest {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected BodyChunkRequest",
+            }));
+        }
+        decode_body_chunk_request(&frame.payload, frame.correlation_id)
+    }
+}
+
+/// Response body chunk (worker→supervisor→frontend).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyChunkResponse {
+    /// Correlation ID matching the original request.
+    pub correlation_id: FrameId,
+    /// Chunk sequence number (0-based).
+    pub sequence: u32,
+    /// True if this is the last chunk.
+    pub is_last: bool,
+    /// Chunk payload.
+    pub payload: Vec<u8>,
+}
+
+impl BodyChunkResponse {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_body_chunk_response(&self, &mut payload)?;
+        Frame::new(MessageKind::BodyChunkResponse.into(), self.correlation_id, payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::BodyChunkResponse {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected BodyChunkResponse",
+            }));
+        }
+        decode_body_chunk_response(&frame.payload, frame.correlation_id)
+    }
+}
+
+/// Body chunk acknowledgment for flow control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyAck {
+    /// Correlation ID matching the request/response.
+    pub correlation_id: FrameId,
+    /// Highest contiguous sequence number received.
+    pub ack_sequence: u32,
+}
+
+impl BodyAck {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_body_ack(&self, &mut payload)?;
+        Frame::new(MessageKind::BodyAck.into(), self.correlation_id, payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::BodyAck {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected BodyAck",
+            }));
+        }
+        decode_body_ack(&frame.payload, frame.correlation_id)
+    }
+}
+
+/// Cancel in-flight body transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyCancel {
+    /// Correlation ID of the transfer to cancel.
+    pub correlation_id: FrameId,
+    /// Reason for cancellation.
+    pub reason: BodyCancelReason,
+}
+
+/// Reason for body cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum BodyCancelReason {
+    /// Client disconnected.
+    ClientDisconnect = 0,
+    /// Request timeout exceeded.
+    Timeout = 1,
+    /// Worker crashed.
+    WorkerCrash = 2,
+    /// Server error.
+    ServerError = 3,
+}
+
+impl BodyCancel {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_body_cancel(&self, &mut payload)?;
+        Frame::new(MessageKind::BodyCancel.into(), self.correlation_id, payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::BodyCancel {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected BodyCancel",
+            }));
+        }
+        decode_body_cancel(&frame.payload, frame.correlation_id)
+    }
+}
+
+// --- ADR-0007/ADR-0014: Supervisor request proxy ----------------------------
+
+/// Forward WebDAV request from frontend to supervisor (for worker routing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardRequest {
+    /// Frontend-generated correlation ID.
+    pub correlation_id: FrameId,
+    /// Target principal UID.
+    pub target_uid: u32,
+    /// Flags (bit 0 = HAS_BODY_STREAM).
+    pub flags: u8,
+    /// Encoded Request frame payload.
+    pub request_payload: Vec<u8>,
+}
+
+impl ForwardRequest {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_forward_request(&self, &mut payload)?;
+        Frame::new(MessageKind::ForwardRequest.into(), self.correlation_id, payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::ForwardRequest {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected ForwardRequest",
+            }));
+        }
+        decode_forward_request(&frame.payload, frame.correlation_id)
+    }
+}
+
+/// Forward worker response from supervisor to frontend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardResponse {
+    /// Correlation ID matching the ForwardRequest.
+    pub correlation_id: FrameId,
+    /// Status code: 0=OK, 1=WorkerNotFound, 2=WorkerBusy, 3=Timeout, 4=WorkerCrashed.
+    pub status: u8,
+    /// Worker's HTTP status code (if status=OK).
+    pub http_status: u16,
+    /// Flags (bit 0 = HAS_BODY_STREAM).
+    pub flags: u8,
+    /// Encoded Response frame payload (if status=OK).
+    pub response_payload: Vec<u8>,
+}
+
+impl ForwardResponse {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_forward_response(&self, &mut payload)?;
+        Frame::new(MessageKind::ForwardResponse.into(), self.correlation_id, payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::ForwardResponse {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected ForwardResponse",
+            }));
+        }
+        decode_forward_response(&frame.payload, frame.correlation_id)
+    }
+}
+
+/// Worker lifecycle event from supervisor to frontend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerEvent {
+    /// Worker UID.
+    pub uid: u32,
+    /// Event type.
+    pub event_type: WorkerEventType,
+}
+
+/// Worker event types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum WorkerEventType {
+    /// Worker started and ready.
+    WorkerStarted = 0,
+    /// Worker stopped gracefully.
+    WorkerStopped = 1,
+    /// Worker crashed.
+    WorkerCrashed = 2,
+    /// Worker idle timeout.
+    WorkerIdleTimeout = 3,
+}
+
+impl WorkerEvent {
+    pub fn into_frame(self, correlation_id: FrameId) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_worker_event(&self, &mut payload)?;
+        Frame::new(MessageKind::WorkerEvent.into(), correlation_id, payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::WorkerEvent {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected WorkerEvent",
+            }));
+        }
+        decode_worker_event(&frame.payload)
+    }
+}
+
 // --- Wire encoding ----------------------------------------------------------
 
 // Simple manual binary encoding within the frame payload. All integers are
@@ -1095,6 +1366,188 @@ fn decode_lock_discovery_response(bytes: &[u8], correlation_id: FrameId) -> Resu
         locks,
         error_message,
     })
+}
+
+// --- ADR-0006: Streaming body encoding --------------------------------------
+
+fn encode_body_chunk_request(req: &BodyChunkRequest, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u64(buf, req.correlation_id.0);
+    write_u32(buf, req.sequence);
+    buf.push(if req.is_last { 1 } else { 0 });
+    write_bytes(buf, &req.payload);
+    Ok(())
+}
+
+fn decode_body_chunk_request(bytes: &[u8], correlation_id: FrameId) -> Result<BodyChunkRequest, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let sequence = read_u32(bytes, &mut pos)?;
+    let is_last = read_u8(bytes, &mut pos)? != 0;
+    let payload = read_bytes(bytes, &mut pos)?;
+    Ok(BodyChunkRequest {
+        correlation_id,
+        sequence,
+        is_last,
+        payload,
+    })
+}
+
+fn encode_body_chunk_response(resp: &BodyChunkResponse, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u64(buf, resp.correlation_id.0);
+    write_u32(buf, resp.sequence);
+    buf.push(if resp.is_last { 1 } else { 0 });
+    write_bytes(buf, &resp.payload);
+    Ok(())
+}
+
+fn decode_body_chunk_response(bytes: &[u8], correlation_id: FrameId) -> Result<BodyChunkResponse, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let sequence = read_u32(bytes, &mut pos)?;
+    let is_last = read_u8(bytes, &mut pos)? != 0;
+    let payload = read_bytes(bytes, &mut pos)?;
+    Ok(BodyChunkResponse {
+        correlation_id,
+        sequence,
+        is_last,
+        payload,
+    })
+}
+
+fn encode_body_ack(ack: &BodyAck, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u64(buf, ack.correlation_id.0);
+    write_u32(buf, ack.ack_sequence);
+    Ok(())
+}
+
+fn decode_body_ack(bytes: &[u8], correlation_id: FrameId) -> Result<BodyAck, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let ack_sequence = read_u32(bytes, &mut pos)?;
+    Ok(BodyAck {
+        correlation_id,
+        ack_sequence,
+    })
+}
+
+fn encode_body_cancel(cancel: &BodyCancel, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u64(buf, cancel.correlation_id.0);
+    buf.push(cancel.reason as u8);
+    Ok(())
+}
+
+fn decode_body_cancel(bytes: &[u8], correlation_id: FrameId) -> Result<BodyCancel, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let reason = BodyCancelReason::try_from(read_u8(bytes, &mut pos)?)
+        .map_err(|_| Error::Validation(ValidationError::InvalidField {
+            field: "cancel reason",
+            reason: "invalid cancel reason",
+        }))?;
+    Ok(BodyCancel {
+        correlation_id,
+        reason,
+    })
+}
+
+impl TryFrom<u8> for BodyCancelReason {
+    type Error = Error;
+
+    fn try_from(v: u8) -> Result<Self, Error> {
+        match v {
+            0 => Ok(BodyCancelReason::ClientDisconnect),
+            1 => Ok(BodyCancelReason::Timeout),
+            2 => Ok(BodyCancelReason::WorkerCrash),
+            3 => Ok(BodyCancelReason::ServerError),
+            _ => Err(Error::Validation(ValidationError::InvalidField {
+                field: "cancel reason",
+                reason: "unknown cancel reason",
+            })),
+        }
+    }
+}
+
+// --- ADR-0007/ADR-0014: Supervisor proxy encoding ---------------------------
+
+fn encode_forward_request(req: &ForwardRequest, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u64(buf, req.correlation_id.0);
+    write_u32(buf, req.target_uid);
+    buf.push(req.flags);
+    write_bytes(buf, &req.request_payload);
+    Ok(())
+}
+
+fn decode_forward_request(bytes: &[u8], correlation_id: FrameId) -> Result<ForwardRequest, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let target_uid = read_u32(bytes, &mut pos)?;
+    let flags = read_u8(bytes, &mut pos)?;
+    let request_payload = read_bytes(bytes, &mut pos)?;
+    Ok(ForwardRequest {
+        correlation_id,
+        target_uid,
+        flags,
+        request_payload,
+    })
+}
+
+fn encode_forward_response(resp: &ForwardResponse, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u64(buf, resp.correlation_id.0);
+    buf.push(resp.status);
+    write_u16(buf, resp.http_status);
+    buf.push(resp.flags);
+    write_bytes(buf, &resp.response_payload);
+    Ok(())
+}
+
+fn decode_forward_response(bytes: &[u8], correlation_id: FrameId) -> Result<ForwardResponse, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let status = read_u8(bytes, &mut pos)?;
+    let http_status = read_u16(bytes, &mut pos)?;
+    let flags = read_u8(bytes, &mut pos)?;
+    let response_payload = read_bytes(bytes, &mut pos)?;
+    Ok(ForwardResponse {
+        correlation_id,
+        status,
+        http_status,
+        flags,
+        response_payload,
+    })
+}
+
+fn encode_worker_event(event: &WorkerEvent, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u32(buf, event.uid);
+    buf.push(event.event_type as u8);
+    Ok(())
+}
+
+fn decode_worker_event(bytes: &[u8]) -> Result<WorkerEvent, Error> {
+    let mut pos = 0;
+    let uid = read_u32(bytes, &mut pos)?;
+    let event_type = WorkerEventType::try_from(read_u8(bytes, &mut pos)?)
+        .map_err(|_| Error::Validation(ValidationError::InvalidField {
+            field: "event type",
+            reason: "invalid event type",
+        }))?;
+    Ok(WorkerEvent { uid, event_type })
+}
+
+impl TryFrom<u8> for WorkerEventType {
+    type Error = Error;
+
+    fn try_from(v: u8) -> Result<Self, Error> {
+        match v {
+            0 => Ok(WorkerEventType::WorkerStarted),
+            1 => Ok(WorkerEventType::WorkerStopped),
+            2 => Ok(WorkerEventType::WorkerCrashed),
+            3 => Ok(WorkerEventType::WorkerIdleTimeout),
+            _ => Err(Error::Validation(ValidationError::InvalidField {
+                field: "event type",
+                reason: "unknown event type",
+            })),
+        }
+    }
 }
 
 // --- SocketPath convenience -------------------------------------------------

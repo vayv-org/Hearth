@@ -12,10 +12,13 @@
 
 use crate::error::{Error, PlatformError};
 use crate::ipc::{
+    BodyAck, BodyCancel, BodyChunkRequest, BodyChunkResponse, ForwardRequest, ForwardResponse,
     FrameId, LockDepth, LockDiscoveryRequest, LockDiscoveryResponse, LockInfo, LockRequest,
-    LockResponse, LockScope, LockToken, LockType, SocketPath, UnlockRequest, UnlockResponse,
+    LockResponse, LockScope, LockToken, LockType, Request, Response, SocketPath,
+    UnlockRequest, UnlockResponse, WorkerEvent,
 };
-use crate::platform::{PeerCredentials, PeerUid, ProcessSpawner};
+use crate::platform::{PeerCredentials, PeerGid, PeerPid, PeerUid, ProcessSpawner, SocketPeer};
+use std::os::unix::net::UnixStream;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
@@ -295,8 +298,8 @@ impl LockService {
             };
             writeln!(w, "{}", json).map_err(Error::Io)?;
             w.flush().map_err(Error::Io)?;
-            // Note: In production, we'd fsync here for durability.
-            // For now, we rely on the OS buffer flush.
+            // fsync for durability - ensure WAL entry is on disk before acknowledging
+            w.get_mut().sync_all().map_err(Error::Io)?;
         }
         Ok(())
     }
@@ -569,6 +572,8 @@ pub struct Supervisor {
     spawner: Box<dyn ProcessSpawner>,
     /// Directory where per-worker sockets are placed.
     runtime_dir: PathBuf,
+    /// Root directory for user home directories (e.g., /home).
+    worker_root: PathBuf,
     /// Embedded lock service (ADR-0004).
     lock_service: LockService,
 }
@@ -577,7 +582,7 @@ use std::sync::Arc;
 
 impl Supervisor {
     /// Create a new supervisor with the given platform spawner.
-    pub fn new(spawner: Box<dyn ProcessSpawner>, runtime_dir: PathBuf) -> Self {
+    pub fn new(spawner: Box<dyn ProcessSpawner>, runtime_dir: PathBuf, worker_root: PathBuf) -> Self {
         let wal_dir = runtime_dir.join("wal");
         let lock_service = LockService::new(wal_dir).expect("failed to create lock service");
         Self {
@@ -586,6 +591,7 @@ impl Supervisor {
             next_corr_id: AtomicU64::new(1),
             spawner,
             runtime_dir,
+            worker_root,
             lock_service,
         }
     }
@@ -636,6 +642,20 @@ impl Supervisor {
             last_completed: None,
         };
 
+        // Build environment for the worker process.
+        let worker_home = self.worker_root.join(uid.0.to_string());
+        let supervisor_sock_path = self.runtime_dir.join("supervisor.sock");
+        let uid_str = uid.0.to_string();
+        let gid_str = credentials.gid.0.to_string();
+        let runtime_dir_str = self.runtime_dir.to_string_lossy().to_string();
+        let env = [
+            (OsStr::new("HEARTH_WORKER_UID"), OsStr::new(&uid_str)),
+            (OsStr::new("HEARTH_WORKER_GID"), OsStr::new(&gid_str)),
+            (OsStr::new("HEARTH_WORKER_ROOT"), worker_home.as_os_str()),
+            (OsStr::new("HEARTH_SUPERVISOR_SOCKET"), supervisor_sock_path.as_os_str()),
+            (OsStr::new("HEARTH_RUNTIME_DIR"), OsStr::new(&runtime_dir_str)),
+        ];
+
         // Attempt real spawn; if unsupported, keep the Starting placeholder.
         match self.spawner.spawn_worker(
             uid,
@@ -643,6 +663,7 @@ impl Supervisor {
             &[],
             std::path::Path::new("/proc/self/exe"),
             &[OsStr::new("hearth-worker")],
+            &env,
         ) {
             Ok(_child) => {
                 // Spawn succeeded; mark Running.
@@ -789,16 +810,163 @@ impl Supervisor {
     pub fn lock_service(&self) -> &LockService {
         &self.lock_service
     }
+
+    /// Handle a ForwardRequest from the frontend: forward the contained Request
+    /// to the appropriate worker and return the ForwardResponse.
+    pub fn handle_forward_request(&self, req: ForwardRequest) -> ForwardResponse {
+        // Extract the target UID
+        let target_uid = PeerUid(req.target_uid);
+
+        // Get or start the worker for this UID
+        let worker_info = match self.get_or_start(&PeerCredentials {
+            uid: target_uid,
+            pid: PeerPid(0),
+            gid: PeerGid(0),
+        }) {
+            Ok(info) => info,
+            Err(_) => {
+                return ForwardResponse {
+                    correlation_id: req.correlation_id,
+                    status: 1, // WorkerNotFound
+                    http_status: 0,
+                    flags: 0,
+                    response_payload: Vec::new(),
+                };
+            }
+        };
+
+        // Check worker state
+        if !worker_info.state.is_accepting() {
+            return ForwardResponse {
+                correlation_id: req.correlation_id,
+                status: 2, // WorkerBusy
+                http_status: 0,
+                flags: 0,
+                response_payload: Vec::new(),
+            };
+        }
+
+        // Connect to worker IPC socket
+        let stream = match UnixStream::connect(worker_info.socket_path.as_path()) {
+            Ok(s) => s,
+            Err(_) => {
+                return ForwardResponse {
+                    correlation_id: req.correlation_id,
+                    status: 4, // WorkerCrashed
+                    http_status: 0,
+                    flags: 0,
+                    response_payload: Vec::new(),
+                };
+            }
+        };
+
+        // Verify peer is the worker
+        let peer_creds = match stream.peer_credentials() {
+            Ok(c) => c,
+            Err(_) => {
+                return ForwardResponse {
+                    correlation_id: req.correlation_id,
+                    status: 4, // WorkerCrashed
+                    http_status: 0,
+                    flags: 0,
+                    response_payload: Vec::new(),
+                };
+            }
+        };
+        if peer_creds.uid != target_uid {
+            return ForwardResponse {
+                correlation_id: req.correlation_id,
+                status: 4, // WorkerCrashed
+                http_status: 0,
+                flags: 0,
+                response_payload: Vec::new(),
+            };
+        }
+
+        // Mark worker as busy
+        let _ = self.set_busy(target_uid);
+
+        // Send the request to worker - the request_payload is the raw payload
+        // of a Request frame. We construct a proper Frame and send it.
+        let mut ipc = crate::ipc::IpcConnection::new(stream);
+        let request_frame = crate::ipc::Frame {
+            version: crate::ipc::PROTOCOL_VERSION,
+            kind: crate::ipc::FrameKind(crate::ipc::MessageKind::Request as u8),
+            flags: req.flags,
+            correlation_id: req.correlation_id,
+            payload: req.request_payload,
+        };
+
+        if ipc.send_frame(&request_frame).is_err() {
+            let _ = self.set_idle(target_uid);
+            return ForwardResponse {
+                correlation_id: req.correlation_id,
+                status: 4, // WorkerCrashed
+                http_status: 0,
+                flags: 0,
+                response_payload: Vec::new(),
+            };
+        }
+
+        // Receive response from worker
+        let response_frame = match ipc.recv_frame() {
+            Ok(f) => f,
+            Err(_) => {
+                let _ = self.set_idle(target_uid);
+                return ForwardResponse {
+                    correlation_id: req.correlation_id,
+                    status: 4, // WorkerCrashed
+                    http_status: 0,
+                    flags: 0,
+                    response_payload: Vec::new(),
+                };
+            }
+        };
+
+        // Mark worker as idle
+        let _ = self.set_idle(target_uid);
+
+        // Encode response frame
+        let mut response_payload = Vec::new();
+        if response_frame.encode(&mut response_payload).is_err() {
+            return ForwardResponse {
+                correlation_id: req.correlation_id,
+                status: 5, // ServerError
+                http_status: 0,
+                flags: 0,
+                response_payload: Vec::new(),
+            };
+        }
+
+        // Extract HTTP status from response if possible
+        let http_status = if let Ok(resp) = Response::from_frame(&response_frame) {
+            resp.status_code
+        } else {
+            500
+        };
+
+        ForwardResponse {
+            correlation_id: req.correlation_id,
+            status: 0, // OK
+            http_status,
+            flags: 0,
+            response_payload,
+        }
+    }
 }
 
 impl Default for Supervisor {
-    /// Default supervisor using the not-yet-implemented Linux spawner and a
-    /// well-known runtime directory. Only for tests and placeholder use.
+    /// Default supervisor using the Linux spawner with sandbox paths.
+    /// Only for tests and placeholder use.
     fn default() -> Self {
         use crate::platform::linux::LinuxProcessSpawner;
+        let runtime_dir = std::path::PathBuf::from("/run/hearth");
+        let worker_root = std::path::PathBuf::from("/home");
+        let spawner = LinuxProcessSpawner::new(worker_root.clone(), runtime_dir.clone());
         Self::new(
-            Box::new(LinuxProcessSpawner),
-            std::path::PathBuf::from("/run/hearth"),
+            Box::new(spawner),
+            runtime_dir,
+            worker_root,
         )
     }
 }
@@ -854,6 +1022,7 @@ mod tests {
             _supplementary_gids: &[PeerGid],
             _executable: &std::path::Path,
             _args: &[&std::ffi::OsStr],
+            _env: &[(&std::ffi::OsStr, &std::ffi::OsStr)],
         ) -> Result<std::process::Child, Error> {
             self.calls.lock().unwrap().push(uid);
             if self.fail {
@@ -880,6 +1049,7 @@ mod tests {
         let sup = Supervisor::new(
             Box::new(spawner.clone()),
             dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
         );
         let info = sup.get_or_start(&creds(1000)).expect("start worker");
         assert_eq!(info.uid, PeerUid(1000));
@@ -893,6 +1063,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let sup = Supervisor::new(
             Box::new(spawner.clone()),
+            dir.path().to_path_buf(),
             dir.path().to_path_buf(),
         );
         let info1 = sup.get_or_start(&creds(1000)).expect("start");
@@ -908,6 +1079,7 @@ mod tests {
         let sup = Supervisor::new(
             Box::new(spawner.clone()),
             dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
         );
         let a = sup.get_or_start(&creds(1000)).expect("start a");
         let b = sup.get_or_start(&creds(1001)).expect("start b");
@@ -921,6 +1093,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let sup = Supervisor::new(
             Box::new(spawner),
+            dir.path().to_path_buf(),
             dir.path().to_path_buf(),
         );
         let err = sup.get_or_start(&creds(1000)).unwrap_err();
@@ -936,6 +1109,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let sup = Supervisor::new(
             Box::new(spawner.clone()),
+            dir.path().to_path_buf(),
             dir.path().to_path_buf(),
         );
         sup.get_or_start(&creds(1000)).expect("start");
@@ -955,6 +1129,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let sup = Supervisor::new(
             Box::new(spawner.clone()),
+            dir.path().to_path_buf(),
             dir.path().to_path_buf(),
         );
         sup.get_or_start(&creds(1000)).expect("start");
@@ -976,6 +1151,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let sup = Supervisor::new(
             Box::new(spawner.clone()),
+            dir.path().to_path_buf(),
             dir.path().to_path_buf(),
         );
         sup.get_or_start(&creds(1000)).expect("start");
@@ -1002,6 +1178,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let sup = Supervisor::new(
             Box::new(spawner),
+            dir.path().to_path_buf(),
             dir.path().to_path_buf(),
         );
 
@@ -1047,6 +1224,7 @@ mod tests {
         let sup = Supervisor::new(
             Box::new(spawner),
             dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
         );
 
         // First lock
@@ -1086,6 +1264,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let sup = Supervisor::new(
             Box::new(spawner),
+            dir.path().to_path_buf(),
             dir.path().to_path_buf(),
         );
 
@@ -1127,6 +1306,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let sup = Supervisor::new(
             Box::new(spawner),
+            dir.path().to_path_buf(),
             dir.path().to_path_buf(),
         );
 
@@ -1175,6 +1355,7 @@ mod tests {
         let sup = Supervisor::new(
             Box::new(spawner),
             dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
         );
 
         // Create a lock
@@ -1210,6 +1391,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let sup = Supervisor::new(
             Box::new(spawner),
+            dir.path().to_path_buf(),
             dir.path().to_path_buf(),
         );
 

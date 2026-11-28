@@ -17,6 +17,18 @@ libc = "0.2"
 # lock token creation (RFC 4918 Section 6.5 requires opaque, unguessable tokens).
 rand = { version = "0.8", features = ["std"] }
 
+# `serde` for configuration serialization/deserialization (ADR-0013).
+serde = { version = "1.0", features = ["derive"] }
+
+# `toml` for configuration file parsing (ADR-0013).
+toml = "0.8"
+
+# `serde_json` for dead property sidecar serialization (ADR-0008).
+serde_json = "1.0"
+
+# `xattr` for extended attribute support (ADR-0008).
+xattr = "1.7"
+
 [dev-dependencies]
 # `tempfile` provides temporary directories for tests.
 tempfile = "3.8"
