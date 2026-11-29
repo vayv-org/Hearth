@@ -14,8 +14,8 @@ mod transport;
 pub use messages::{
     BodyAck, BodyCancel, BodyChunkRequest, BodyChunkResponse, ForwardRequest, ForwardResponse,
     LockCompatibility, LockDepth, LockDiscoveryRequest, LockDiscoveryResponse, LockInfo,
-    LockRequest, LockResponse, LockScope, LockToken, LockType, MessageKind, Notification,
-    Request, Response, UnlockRequest, UnlockResponse, WorkerEvent,
+    LockRequest, LockResponse, LockScope, LockToken, LockType, MessageKind, Notification, Request,
+    Response, UnlockRequest, UnlockResponse, WorkerEvent,
 };
 pub use transport::{IpcConnection, IpcListener};
 

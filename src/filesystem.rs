@@ -122,12 +122,16 @@ impl SafePath {
 
     /// Check if path is a directory.
     pub fn is_dir(&self) -> bool {
-        fs::metadata(&self.resolved).map(|m| m.is_dir()).unwrap_or(false)
+        fs::metadata(&self.resolved)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
     }
 
     /// Check if path is a file.
     pub fn is_file(&self) -> bool {
-        fs::metadata(&self.resolved).map(|m| m.is_file()).unwrap_or(false)
+        fs::metadata(&self.resolved)
+            .map(|m| m.is_file())
+            .unwrap_or(false)
     }
 
     /// Check if path is a symlink.
@@ -210,10 +214,12 @@ pub fn validated_path(root: &Path, requested: &Path) -> Result<SafePath, Error> 
                     } else {
                         return Err(Error::Io(e));
                     }
-                    ancestor = ancestor.parent().ok_or_else(|| Error::Validation(ValidationError::InvalidField {
-                        field: "path",
-                        reason: "cannot resolve parent",
-                    }))?;
+                    ancestor = ancestor.parent().ok_or({
+                        Error::Validation(ValidationError::InvalidField {
+                            field: "path",
+                            reason: "cannot resolve parent",
+                        })
+                    })?;
                 }
                 let ancestor_resolved = fs::canonicalize(ancestor).map_err(Error::Io)?;
                 let mut candidate = ancestor_resolved;
@@ -285,9 +291,7 @@ impl ResourceProperties {
         let content_length = if m.is_file() { Some(m.len()) } else { None };
 
         // last_modified: convert to RFC 1123
-        let last_modified = m.modified().ok().and_then(|t| {
-            Some(httpdate::fmt_http_date(t.into()))
-        });
+        let last_modified = m.modified().ok().map(httpdate::fmt_http_date);
 
         // etag: simple hash of inode + size + mtime (not cryptographically strong)
         let etag = format!(
@@ -307,9 +311,11 @@ impl ResourceProperties {
             .and_then(mime_guess_from_ext);
 
         // creation_date: use birth time if available, else mtime
-        let creation_date = m.created().ok().or_else(|| m.modified().ok()).and_then(|t| {
-            Some(httpdate::fmt_http_date(t.into()))
-        });
+        let creation_date = m
+            .created()
+            .ok()
+            .or_else(|| m.modified().ok())
+            .map(httpdate::fmt_http_date);
 
         Self {
             resource_type,
@@ -418,7 +424,9 @@ const MAX_DEAD_PROPS_SIZE: usize = 256 * 1024; // 256 KiB
 /// Get dead properties for a resource.
 ///
 /// Tries xattr first, falls back to sidecar file.
-pub fn get_dead_properties(safe: &SafePath) -> Result<std::collections::HashMap<String, String>, Error> {
+pub fn get_dead_properties(
+    safe: &SafePath,
+) -> Result<std::collections::HashMap<String, String>, Error> {
     // Try xattr first
     if let Ok(props) = get_dead_properties_xattr(safe) {
         return Ok(props);
@@ -430,14 +438,19 @@ pub fn get_dead_properties(safe: &SafePath) -> Result<std::collections::HashMap<
 /// Set dead properties for a resource (atomic replace).
 ///
 /// Tries xattr first, falls back to sidecar.
-pub fn set_dead_properties(safe: &SafePath, props: &std::collections::HashMap<String, String>) -> Result<(), Error> {
+pub fn set_dead_properties(
+    safe: &SafePath,
+    props: &std::collections::HashMap<String, String>,
+) -> Result<(), Error> {
     // Validate total size
     let total_size: usize = props.iter().map(|(k, v)| k.len() + v.len()).sum();
     if total_size > MAX_DEAD_PROPS_SIZE {
-        return Err(Error::ResourceLimit(crate::error::ResourceLimitError::FrameTooLarge {
-            actual: total_size,
-            max: MAX_DEAD_PROPS_SIZE,
-        }));
+        return Err(Error::ResourceLimit(
+            crate::error::ResourceLimitError::FrameTooLarge {
+                actual: total_size,
+                max: MAX_DEAD_PROPS_SIZE,
+            },
+        ));
     }
 
     // Try xattr first
@@ -458,23 +471,30 @@ pub fn remove_dead_properties(safe: &SafePath, keys: &[String]) -> Result<(), Er
 }
 
 /// Get dead properties via xattr.
-fn get_dead_properties_xattr(safe: &SafePath) -> Result<std::collections::HashMap<String, String>, Error> {
+fn get_dead_properties_xattr(
+    safe: &SafePath,
+) -> Result<std::collections::HashMap<String, String>, Error> {
     let mut props = std::collections::HashMap::new();
     let xattrs = xattr::list(safe.resolved()).map_err(Error::Io)?;
     for name in xattrs {
         let name_os = name.to_os_string();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with(DEAD_PROP_XATTR_PREFIX) {
-            let key = name_str[DEAD_PROP_XATTR_PREFIX.len()..].to_string();
-            let value_bytes = xattr::get(safe.resolved(), &name_os).map_err(Error::Io)?
-                .ok_or_else(|| Error::Validation(crate::error::ValidationError::InvalidField {
+        if let Some(key) = name_str.strip_prefix(DEAD_PROP_XATTR_PREFIX) {
+            let key = key.to_string();
+            let value_bytes = xattr::get(safe.resolved(), &name_os)
+                .map_err(Error::Io)?
+                .ok_or({
+                    Error::Validation(crate::error::ValidationError::InvalidField {
+                        field: "xattr value",
+                        reason: "xattr not found",
+                    })
+                })?;
+            let value = String::from_utf8(value_bytes).map_err(|_| {
+                Error::Validation(crate::error::ValidationError::InvalidField {
                     field: "xattr value",
-                    reason: "xattr not found",
-                }))?;
-            let value = String::from_utf8(value_bytes).map_err(|_| Error::Validation(crate::error::ValidationError::InvalidField {
-                field: "xattr value",
-                reason: "not valid UTF-8",
-            }))?;
+                    reason: "not valid UTF-8",
+                })
+            })?;
             props.insert(key, value);
         }
     }
@@ -482,13 +502,16 @@ fn get_dead_properties_xattr(safe: &SafePath) -> Result<std::collections::HashMa
 }
 
 /// Set dead properties via xattr.
-fn set_dead_properties_xattr(safe: &SafePath, props: &std::collections::HashMap<String, String>) -> Result<(), Error> {
+fn set_dead_properties_xattr(
+    safe: &SafePath,
+    props: &std::collections::HashMap<String, String>,
+) -> Result<(), Error> {
     // First, remove all existing dav.* xattrs
     let xattrs = xattr::list(safe.resolved()).map_err(Error::Io)?;
     for name in xattrs {
         let name_str = name.to_string_lossy();
         if name_str.starts_with(DEAD_PROP_XATTR_PREFIX) {
-            xattr::remove(safe.resolved(), name.to_os_string()).map_err(Error::Io)?;
+            xattr::remove(safe.resolved(), &name).map_err(Error::Io)?;
         }
     }
     // Set new xattrs
@@ -500,49 +523,79 @@ fn set_dead_properties_xattr(safe: &SafePath, props: &std::collections::HashMap<
 }
 
 /// Get dead properties via sidecar file.
-fn get_dead_properties_sidecar(safe: &SafePath) -> Result<std::collections::HashMap<String, String>, Error> {
-    let sidecar_path = safe.resolved().with_extension(format!("{}{}", safe.resolved().extension().unwrap_or_default().to_string_lossy(), DEAD_PROP_SIDECAR_SUFFIX));
+fn get_dead_properties_sidecar(
+    safe: &SafePath,
+) -> Result<std::collections::HashMap<String, String>, Error> {
+    let sidecar_path = safe.resolved().with_extension(format!(
+        "{}{}",
+        safe.resolved()
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy(),
+        DEAD_PROP_SIDECAR_SUFFIX
+    ));
     // If no extension, just append suffix
     let sidecar_path = if sidecar_path.extension().is_some() {
         sidecar_path
     } else {
-        safe.resolved().with_file_name(format!("{}{}", safe.resolved().file_name().unwrap().to_string_lossy(), DEAD_PROP_SIDECAR_SUFFIX))
+        safe.resolved().with_file_name(format!(
+            "{}{}",
+            safe.resolved().file_name().unwrap().to_string_lossy(),
+            DEAD_PROP_SIDECAR_SUFFIX
+        ))
     };
-    
+
     if !sidecar_path.exists() {
         return Ok(std::collections::HashMap::new());
     }
-    
+
     let content = std::fs::read_to_string(&sidecar_path).map_err(Error::Io)?;
-    let props: std::collections::HashMap<String, String> = serde_json::from_str(&content).map_err(|_| Error::Validation(crate::error::ValidationError::InvalidField {
-        field: "sidecar",
-        reason: "invalid JSON",
-    }))?;
+    let props: std::collections::HashMap<String, String> =
+        serde_json::from_str(&content).map_err(|_| {
+            Error::Validation(crate::error::ValidationError::InvalidField {
+                field: "sidecar",
+                reason: "invalid JSON",
+            })
+        })?;
     Ok(props)
 }
 
 /// Set dead properties via sidecar file.
-fn set_dead_properties_sidecar(safe: &SafePath, props: &std::collections::HashMap<String, String>) -> Result<(), Error> {
-    let sidecar_path = safe.resolved().with_extension(format!("{}{}", safe.resolved().extension().unwrap_or_default().to_string_lossy(), DEAD_PROP_SIDECAR_SUFFIX));
+fn set_dead_properties_sidecar(
+    safe: &SafePath,
+    props: &std::collections::HashMap<String, String>,
+) -> Result<(), Error> {
+    let sidecar_path = safe.resolved().with_extension(format!(
+        "{}{}",
+        safe.resolved()
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy(),
+        DEAD_PROP_SIDECAR_SUFFIX
+    ));
     let sidecar_path = if sidecar_path.extension().is_some() {
         sidecar_path
     } else {
-        safe.resolved().with_file_name(format!("{}{}", safe.resolved().file_name().unwrap().to_string_lossy(), DEAD_PROP_SIDECAR_SUFFIX))
+        safe.resolved().with_file_name(format!(
+            "{}{}",
+            safe.resolved().file_name().unwrap().to_string_lossy(),
+            DEAD_PROP_SIDECAR_SUFFIX
+        ))
     };
-    
-    let content = serde_json::to_string(props).map_err(|_| Error::Validation(crate::error::ValidationError::InvalidField {
-        field: "sidecar",
-        reason: "JSON serialization failed",
-    }))?;
+
+    let content = serde_json::to_string(props).map_err(|_| {
+        Error::Validation(crate::error::ValidationError::InvalidField {
+            field: "sidecar",
+            reason: "JSON serialization failed",
+        })
+    })?;
     std::fs::write(&sidecar_path, content).map_err(Error::Io)
 }
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::io::Write;
     use tempfile::tempdir;
 
     #[test]

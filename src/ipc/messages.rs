@@ -196,7 +196,11 @@ impl LockToken {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let mut hasher = DefaultHasher::new();
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos().hash(&mut hasher);
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .hash(&mut hasher);
         std::thread::current().id().hash(&mut hasher);
         let rand: u64 = rand::random();
         rand.hash(&mut hasher);
@@ -442,7 +446,11 @@ impl LockRequest {
     pub fn into_frame(self) -> Result<Frame, Error> {
         let mut payload = Vec::new();
         encode_lock_request(&self, &mut payload)?;
-        Frame::new(MessageKind::LockRequest.into(), self.correlation_id, payload)
+        Frame::new(
+            MessageKind::LockRequest.into(),
+            self.correlation_id,
+            payload,
+        )
     }
 
     pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
@@ -474,7 +482,11 @@ impl LockResponse {
     pub fn into_frame(self) -> Result<Frame, Error> {
         let mut payload = Vec::new();
         encode_lock_response(&self, &mut payload)?;
-        Frame::new(MessageKind::LockResponse.into(), self.correlation_id, payload)
+        Frame::new(
+            MessageKind::LockResponse.into(),
+            self.correlation_id,
+            payload,
+        )
     }
 
     pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
@@ -504,7 +516,11 @@ impl UnlockRequest {
     pub fn into_frame(self) -> Result<Frame, Error> {
         let mut payload = Vec::new();
         encode_unlock_request(&self, &mut payload)?;
-        Frame::new(MessageKind::UnlockRequest.into(), self.correlation_id, payload)
+        Frame::new(
+            MessageKind::UnlockRequest.into(),
+            self.correlation_id,
+            payload,
+        )
     }
 
     pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
@@ -534,7 +550,11 @@ impl UnlockResponse {
     pub fn into_frame(self) -> Result<Frame, Error> {
         let mut payload = Vec::new();
         encode_unlock_response(&self, &mut payload)?;
-        Frame::new(MessageKind::UnlockResponse.into(), self.correlation_id, payload)
+        Frame::new(
+            MessageKind::UnlockResponse.into(),
+            self.correlation_id,
+            payload,
+        )
     }
 
     pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
@@ -566,7 +586,11 @@ impl LockDiscoveryRequest {
     pub fn into_frame(self) -> Result<Frame, Error> {
         let mut payload = Vec::new();
         encode_lock_discovery_request(&self, &mut payload)?;
-        Frame::new(MessageKind::LockDiscoveryRequest.into(), self.correlation_id, payload)
+        Frame::new(
+            MessageKind::LockDiscoveryRequest.into(),
+            self.correlation_id,
+            payload,
+        )
     }
 
     pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
@@ -598,7 +622,11 @@ impl LockDiscoveryResponse {
     pub fn into_frame(self) -> Result<Frame, Error> {
         let mut payload = Vec::new();
         encode_lock_discovery_response(&self, &mut payload)?;
-        Frame::new(MessageKind::LockDiscoveryResponse.into(), self.correlation_id, payload)
+        Frame::new(
+            MessageKind::LockDiscoveryResponse.into(),
+            self.correlation_id,
+            payload,
+        )
     }
 
     pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
@@ -632,7 +660,11 @@ impl BodyChunkRequest {
     pub fn into_frame(self) -> Result<Frame, Error> {
         let mut payload = Vec::new();
         encode_body_chunk_request(&self, &mut payload)?;
-        Frame::new(MessageKind::BodyChunkRequest.into(), self.correlation_id, payload)
+        Frame::new(
+            MessageKind::BodyChunkRequest.into(),
+            self.correlation_id,
+            payload,
+        )
     }
 
     pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
@@ -664,7 +696,11 @@ impl BodyChunkResponse {
     pub fn into_frame(self) -> Result<Frame, Error> {
         let mut payload = Vec::new();
         encode_body_chunk_response(&self, &mut payload)?;
-        Frame::new(MessageKind::BodyChunkResponse.into(), self.correlation_id, payload)
+        Frame::new(
+            MessageKind::BodyChunkResponse.into(),
+            self.correlation_id,
+            payload,
+        )
     }
 
     pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
@@ -768,7 +804,11 @@ impl ForwardRequest {
     pub fn into_frame(self) -> Result<Frame, Error> {
         let mut payload = Vec::new();
         encode_forward_request(&self, &mut payload)?;
-        Frame::new(MessageKind::ForwardRequest.into(), self.correlation_id, payload)
+        Frame::new(
+            MessageKind::ForwardRequest.into(),
+            self.correlation_id,
+            payload,
+        )
     }
 
     pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
@@ -802,7 +842,11 @@ impl ForwardResponse {
     pub fn into_frame(self) -> Result<Frame, Error> {
         let mut payload = Vec::new();
         encode_forward_response(&self, &mut payload)?;
-        Frame::new(MessageKind::ForwardResponse.into(), self.correlation_id, payload)
+        Frame::new(
+            MessageKind::ForwardResponse.into(),
+            self.correlation_id,
+            payload,
+        )
     }
 
     pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
@@ -1301,7 +1345,10 @@ fn decode_unlock_response(bytes: &[u8], correlation_id: FrameId) -> Result<Unloc
     })
 }
 
-fn encode_lock_discovery_request(req: &LockDiscoveryRequest, buf: &mut Vec<u8>) -> Result<(), Error> {
+fn encode_lock_discovery_request(
+    req: &LockDiscoveryRequest,
+    buf: &mut Vec<u8>,
+) -> Result<(), Error> {
     write_u64(buf, req.correlation_id.0);
     write_u32(buf, req.owner_uid);
     write_bytes(buf, req.path.as_bytes());
@@ -1309,7 +1356,10 @@ fn encode_lock_discovery_request(req: &LockDiscoveryRequest, buf: &mut Vec<u8>) 
     Ok(())
 }
 
-fn decode_lock_discovery_request(bytes: &[u8], correlation_id: FrameId) -> Result<LockDiscoveryRequest, Error> {
+fn decode_lock_discovery_request(
+    bytes: &[u8],
+    correlation_id: FrameId,
+) -> Result<LockDiscoveryRequest, Error> {
     let mut pos = 0;
     let _cid = read_u64(bytes, &mut pos)?;
     let owner_uid = read_u32(bytes, &mut pos)?;
@@ -1323,7 +1373,10 @@ fn decode_lock_discovery_request(bytes: &[u8], correlation_id: FrameId) -> Resul
     })
 }
 
-fn encode_lock_discovery_response(resp: &LockDiscoveryResponse, buf: &mut Vec<u8>) -> Result<(), Error> {
+fn encode_lock_discovery_response(
+    resp: &LockDiscoveryResponse,
+    buf: &mut Vec<u8>,
+) -> Result<(), Error> {
     write_u64(buf, resp.correlation_id.0);
     write_u16(buf, resp.status_code);
     write_u16(buf, resp.locks.len() as u16);
@@ -1338,7 +1391,10 @@ fn encode_lock_discovery_response(resp: &LockDiscoveryResponse, buf: &mut Vec<u8
     Ok(())
 }
 
-fn decode_lock_discovery_response(bytes: &[u8], correlation_id: FrameId) -> Result<LockDiscoveryResponse, Error> {
+fn decode_lock_discovery_response(
+    bytes: &[u8],
+    correlation_id: FrameId,
+) -> Result<LockDiscoveryResponse, Error> {
     let mut pos = 0;
     let _cid = read_u64(bytes, &mut pos)?;
     let status_code = read_u16(bytes, &mut pos)?;
@@ -1378,7 +1434,10 @@ fn encode_body_chunk_request(req: &BodyChunkRequest, buf: &mut Vec<u8>) -> Resul
     Ok(())
 }
 
-fn decode_body_chunk_request(bytes: &[u8], correlation_id: FrameId) -> Result<BodyChunkRequest, Error> {
+fn decode_body_chunk_request(
+    bytes: &[u8],
+    correlation_id: FrameId,
+) -> Result<BodyChunkRequest, Error> {
     let mut pos = 0;
     let _cid = read_u64(bytes, &mut pos)?;
     let sequence = read_u32(bytes, &mut pos)?;
@@ -1400,7 +1459,10 @@ fn encode_body_chunk_response(resp: &BodyChunkResponse, buf: &mut Vec<u8>) -> Re
     Ok(())
 }
 
-fn decode_body_chunk_response(bytes: &[u8], correlation_id: FrameId) -> Result<BodyChunkResponse, Error> {
+fn decode_body_chunk_response(
+    bytes: &[u8],
+    correlation_id: FrameId,
+) -> Result<BodyChunkResponse, Error> {
     let mut pos = 0;
     let _cid = read_u64(bytes, &mut pos)?;
     let sequence = read_u32(bytes, &mut pos)?;
@@ -1439,11 +1501,12 @@ fn encode_body_cancel(cancel: &BodyCancel, buf: &mut Vec<u8>) -> Result<(), Erro
 fn decode_body_cancel(bytes: &[u8], correlation_id: FrameId) -> Result<BodyCancel, Error> {
     let mut pos = 0;
     let _cid = read_u64(bytes, &mut pos)?;
-    let reason = BodyCancelReason::try_from(read_u8(bytes, &mut pos)?)
-        .map_err(|_| Error::Validation(ValidationError::InvalidField {
+    let reason = BodyCancelReason::try_from(read_u8(bytes, &mut pos)?).map_err(|_| {
+        Error::Validation(ValidationError::InvalidField {
             field: "cancel reason",
             reason: "invalid cancel reason",
-        }))?;
+        })
+    })?;
     Ok(BodyCancel {
         correlation_id,
         reason,
@@ -1500,7 +1563,10 @@ fn encode_forward_response(resp: &ForwardResponse, buf: &mut Vec<u8>) -> Result<
     Ok(())
 }
 
-fn decode_forward_response(bytes: &[u8], correlation_id: FrameId) -> Result<ForwardResponse, Error> {
+fn decode_forward_response(
+    bytes: &[u8],
+    correlation_id: FrameId,
+) -> Result<ForwardResponse, Error> {
     let mut pos = 0;
     let _cid = read_u64(bytes, &mut pos)?;
     let status = read_u8(bytes, &mut pos)?;
@@ -1525,11 +1591,12 @@ fn encode_worker_event(event: &WorkerEvent, buf: &mut Vec<u8>) -> Result<(), Err
 fn decode_worker_event(bytes: &[u8]) -> Result<WorkerEvent, Error> {
     let mut pos = 0;
     let uid = read_u32(bytes, &mut pos)?;
-    let event_type = WorkerEventType::try_from(read_u8(bytes, &mut pos)?)
-        .map_err(|_| Error::Validation(ValidationError::InvalidField {
+    let event_type = WorkerEventType::try_from(read_u8(bytes, &mut pos)?).map_err(|_| {
+        Error::Validation(ValidationError::InvalidField {
             field: "event type",
             reason: "invalid event type",
-        }))?;
+        })
+    })?;
     Ok(WorkerEvent { uid, event_type })
 }
 

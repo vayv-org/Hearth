@@ -65,7 +65,7 @@ pub trait SocketPeer {
 /// platform boundary through which that happens. Both Linux and OpenBSD
 /// implementations perform credential transitions (initgroups/setgid/setuid)
 /// in a pre-exec hook.
-pub trait ProcessSpawner {
+pub trait ProcessSpawner: Send + Sync {
     fn spawn_worker(
         &self,
         uid: PeerUid,

@@ -7,7 +7,10 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use crate::error::{Error, IpcFramingError, PlatformError};
-use crate::ipc::{BodyAck, BodyCancel, BodyChunkRequest, BodyChunkResponse, Frame, HEADER_LEN, PROTOCOL_VERSION, SocketPath};
+use crate::ipc::{
+    BodyAck, BodyCancel, BodyChunkRequest, BodyChunkResponse, Frame, HEADER_LEN, PROTOCOL_VERSION,
+    SocketPath,
+};
 
 // ADR-0002 Accepted: Unix-domain sockets for local IPC. Stream sockets require
 // explicit framing, which is provided by [`crate::ipc::Frame`].
@@ -63,6 +66,11 @@ pub struct IpcConnection {
 impl IpcConnection {
     pub fn new(stream: UnixStream) -> Self {
         Self { stream }
+    }
+
+    /// Consume the connection and return the underlying UnixStream.
+    pub fn into_inner(self) -> UnixStream {
+        self.stream
     }
 
     /// Send a single frame. The entire frame is written before returning.

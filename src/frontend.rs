@@ -8,9 +8,9 @@
 //! production deployment would use a battle-tested HTTP library; this is
 //! protocol-first and dependency-minimal for the foundation slice.
 
-use crate::error::{Error, ValidationError, ResourceLimitError};
+use crate::error::{Error, ResourceLimitError, ValidationError};
 use crate::ipc::{ForwardRequest, ForwardResponse, IpcConnection, Request, Response, SocketPath};
-use crate::platform::{PeerCredentials, PeerPid, PeerGid, PeerUid, SocketPeer};
+use crate::platform::{PeerCredentials, PeerGid, PeerPid, PeerUid, SocketPeer};
 use crate::supervisor::Supervisor;
 use std::collections::BTreeMap;
 use std::env;
@@ -64,7 +64,8 @@ impl HttpResponse {
     }
 
     pub fn with_body(mut self, body: Vec<u8>) -> Self {
-        self.headers.insert("content-length".to_string(), body.len().to_string());
+        self.headers
+            .insert("content-length".to_string(), body.len().to_string());
         self.body = body;
         self
     }
@@ -137,7 +138,11 @@ pub fn parse_request<R: BufRead>(reader: &mut R, max_body: usize) -> Result<Http
             reason: "malformed",
         }));
     }
-    let (method, path, version) = (parts[0].to_string(), parts[1].to_string(), parts[2].to_string());
+    let (method, path, version) = (
+        parts[0].to_string(),
+        parts[1].to_string(),
+        parts[2].to_string(),
+    );
 
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(Error::Validation(ValidationError::InvalidField {
@@ -169,10 +174,12 @@ pub fn parse_request<R: BufRead>(reader: &mut R, max_body: usize) -> Result<Http
         if header_line.is_empty() {
             break; // end of headers
         }
-        let idx = header_line.find(':').ok_or_else(|| Error::Validation(ValidationError::InvalidField {
-            field: "header",
-            reason: "missing colon",
-        }))?;
+        let idx = header_line.find(':').ok_or({
+            Error::Validation(ValidationError::InvalidField {
+                field: "header",
+                reason: "missing colon",
+            })
+        })?;
         let name = header_line[..idx].trim().to_lowercase();
         let value = header_line[idx + 1..].trim().to_string();
         if name.len() > MAX_HEADER_NAME || value.len() > MAX_HEADER_VALUE {
@@ -186,10 +193,12 @@ pub fn parse_request<R: BufRead>(reader: &mut R, max_body: usize) -> Result<Http
 
     // Read body (if Content-Length or Transfer-Encoding: chunked)
     let body = if let Some(cl) = headers.get("content-length") {
-        let len: usize = cl.parse().map_err(|_| Error::Validation(ValidationError::InvalidField {
-            field: "content-length",
-            reason: "invalid",
-        }))?;
+        let len: usize = cl.parse().map_err(|_| {
+            Error::Validation(ValidationError::InvalidField {
+                field: "content-length",
+                reason: "invalid",
+            })
+        })?;
         if len > max_body {
             return Err(Error::ResourceLimit(ResourceLimitError::FrameTooLarge {
                 actual: len,
@@ -199,7 +208,12 @@ pub fn parse_request<R: BufRead>(reader: &mut R, max_body: usize) -> Result<Http
         let mut body = vec![0u8; len];
         reader.read_exact(&mut body).map_err(Error::Io)?;
         body
-    } else if headers.get("transfer-encoding").map(|v| v.to_lowercase()).as_deref() == Some("chunked") {
+    } else if headers
+        .get("transfer-encoding")
+        .map(|v| v.to_lowercase())
+        .as_deref()
+        == Some("chunked")
+    {
         read_chunked_body(reader, max_body)?
     } else {
         Vec::new()
@@ -263,18 +277,22 @@ fn authenticate_request(req: &HttpRequest) -> Result<PeerCredentials, Error> {
     if let Some(auth_header) = req.headers.get("authorization") {
         if let Some(encoded) = auth_header.strip_prefix("Basic ") {
             // Decode base64
-            let decoded = base64_decode(encoded).ok_or_else(|| Error::Validation(ValidationError::InvalidField {
-                field: "authorization",
-                reason: "invalid base64",
-            }))?;
+            let decoded = base64_decode(encoded).ok_or({
+                Error::Validation(ValidationError::InvalidField {
+                    field: "authorization",
+                    reason: "invalid base64",
+                })
+            })?;
             // Split username:password
             if let Some((username, _password)) = decoded.split_once(':') {
                 // For now, username is the numeric uid
                 // In production, this would look up the user in a user database
-                let uid: u32 = username.parse().map_err(|_| Error::Validation(ValidationError::InvalidField {
-                    field: "authorization",
-                    reason: "username must be numeric uid",
-                }))?;
+                let uid: u32 = username.parse().map_err(|_| {
+                    Error::Validation(ValidationError::InvalidField {
+                        field: "authorization",
+                        reason: "username must be numeric uid",
+                    })
+                })?;
                 return Ok(PeerCredentials {
                     uid: PeerUid(uid),
                     pid: PeerPid(0),
@@ -290,10 +308,12 @@ fn authenticate_request(req: &HttpRequest) -> Result<PeerCredentials, Error> {
 
     // Fallback: X-Forwarded-User for testing behind reverse proxy
     if let Some(user_header) = req.headers.get("x-forwarded-user") {
-        let uid: u32 = user_header.parse().map_err(|_| Error::Validation(ValidationError::InvalidField {
-            field: "x-forwarded-user",
-            reason: "must be a valid uid",
-        }))?;
+        let uid: u32 = user_header.parse().map_err(|_| {
+            Error::Validation(ValidationError::InvalidField {
+                field: "x-forwarded-user",
+                reason: "must be a valid uid",
+            })
+        })?;
         return Ok(PeerCredentials {
             uid: PeerUid(uid),
             pid: PeerPid(0),
@@ -319,11 +339,12 @@ fn authenticate_request(req: &HttpRequest) -> Result<PeerCredentials, Error> {
 /// Minimal base64 decode (standard alphabet, no padding required)
 fn base64_decode(s: &str) -> Option<String> {
     use std::collections::HashMap;
-    let alphabet: HashMap<char, u8> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-        .chars()
-        .enumerate()
-        .map(|(i, c)| (c, i as u8))
-        .collect();
+    let alphabet: HashMap<char, u8> =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| (c, i as u8))
+            .collect();
 
     let mut bits = 0u32;
     let mut bit_count = 0;
@@ -381,7 +402,10 @@ impl Frontend {
         listener.set_nonblocking(false).map_err(Error::Io)?;
 
         // Create supervisor with the same runtime directory as the supervisor socket.
-        let runtime_dir = config.supervisor_socket.as_path().parent()
+        let runtime_dir = config
+            .supervisor_socket
+            .as_path()
+            .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("/run/hearth"));
         let supervisor = Supervisor::new(
@@ -454,7 +478,8 @@ impl Frontend {
         };
 
         // Connect to supervisor socket
-        let supervisor_stream = UnixStream::connect(self.config.supervisor_socket.as_path()).map_err(Error::Io)?;
+        let supervisor_stream =
+            UnixStream::connect(self.config.supervisor_socket.as_path()).map_err(Error::Io)?;
 
         // Verify peer is the supervisor (should be root)
         let peer_creds = supervisor_stream.peer_credentials()?;
@@ -494,9 +519,9 @@ impl Frontend {
                 http_resp
             }
             1 => HttpResponse::new(502).with_body(b"Worker not found".to_vec()), // WorkerNotFound
-            2 => HttpResponse::new(503).with_body(b"Worker busy".to_vec()), // WorkerBusy
-            3 => HttpResponse::new(504).with_body(b"Request timeout".to_vec()), // Timeout
-            4 => HttpResponse::new(502).with_body(b"Worker crashed".to_vec()), // WorkerCrashed
+            2 => HttpResponse::new(503).with_body(b"Worker busy".to_vec()),      // WorkerBusy
+            3 => HttpResponse::new(504).with_body(b"Request timeout".to_vec()),  // Timeout
+            4 => HttpResponse::new(502).with_body(b"Worker crashed".to_vec()),   // WorkerCrashed
             _ => HttpResponse::new(500).with_body(b"Supervisor error".to_vec()),
         };
 
@@ -534,7 +559,8 @@ mod tests {
 
     #[test]
     fn parse_chunked() {
-        let data = b"POST /upload HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let data =
+            b"POST /upload HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
         let mut cursor = Cursor::new(data);
         let req = parse_request(&mut cursor, 1024).unwrap();
         assert_eq!(req.body, b"hello");
@@ -542,7 +568,10 @@ mod tests {
 
     #[test]
     fn oversized_body_rejected() {
-        let data = format!("POST / HTTP/1.1\r\nContent-Length: 2000\r\n\r\n{}", "x".repeat(2000));
+        let data = format!(
+            "POST / HTTP/1.1\r\nContent-Length: 2000\r\n\r\n{}",
+            "x".repeat(2000)
+        );
         let mut cursor = Cursor::new(data);
         let err = parse_request(&mut cursor, 100).unwrap_err();
         assert!(matches!(err, Error::ResourceLimit(_)));

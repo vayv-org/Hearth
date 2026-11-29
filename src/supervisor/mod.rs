@@ -12,13 +12,11 @@
 
 use crate::error::{Error, PlatformError};
 use crate::ipc::{
-    BodyAck, BodyCancel, BodyChunkRequest, BodyChunkResponse, ForwardRequest, ForwardResponse,
-    FrameId, LockDepth, LockDiscoveryRequest, LockDiscoveryResponse, LockInfo, LockRequest,
-    LockResponse, LockScope, LockToken, LockType, Request, Response, SocketPath,
-    UnlockRequest, UnlockResponse, WorkerEvent,
+    ForwardRequest, ForwardResponse, FrameId, LockDepth, LockDiscoveryRequest,
+    LockDiscoveryResponse, LockInfo, LockRequest, LockResponse, LockScope, LockToken, LockType,
+    Response, SocketPath, UnlockRequest, UnlockResponse,
 };
 use crate::platform::{PeerCredentials, PeerGid, PeerPid, PeerUid, ProcessSpawner, SocketPeer};
-use std::os::unix::net::UnixStream;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
@@ -62,10 +60,8 @@ impl WorkerState {
     }
 }
 
-// --- Worker info ------------------------------------------------------------
-
 /// Bookkeeping for a registered worker.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct WorkerInfo {
     /// OS user id the worker runs as.
     pub uid: PeerUid,
@@ -78,6 +74,8 @@ pub struct WorkerInfo {
     /// Last completed-operation timestamp (seconds since epoch) for idle
     /// accounting; `None` while no operation has completed.
     pub last_completed: Option<u64>,
+    /// Active IPC connection to the worker (if connected).
+    pub connection: Option<std::os::unix::net::UnixStream>,
 }
 
 // --- Lock Service (ADR-0004) ------------------------------------------------
@@ -121,6 +119,7 @@ impl LockService {
             let file = OpenOptions::new()
                 .create(true)
                 .write(true)
+                .truncate(true)
                 .open(&wal_path)
                 .map_err(Error::Io)?;
             Some(BufWriter::new(file))
@@ -151,10 +150,7 @@ impl LockService {
             if let Some(entry) = Self::parse_wal_entry(&line) {
                 match entry {
                     WalEntry::Lock(info) => {
-                        locks
-                            .entry(info.path.clone())
-                            .or_default()
-                            .push(info);
+                        locks.entry(info.path.clone()).or_default().push(info);
                     }
                     WalEntry::Unlock { token } => {
                         // Remove lock by token from all paths
@@ -181,17 +177,16 @@ impl LockService {
                 let entry_type = &line[type_start..type_start + type_end];
                 if entry_type == "lock" {
                     // Parse lock entry - simplified, in production use serde_json
-                    if let Ok(info) = Self::parse_lock_info(&line) {
+                    if let Ok(info) = Self::parse_lock_info(line) {
                         return Some(WalEntry::Lock(info));
                     }
-                } else if entry_type == "unlock" {
-                    if let Some(token_start) = line.find("\"token\":\"") {
-                        let token_start = token_start + 9;
-                        if let Some(token_end) = line[token_start..].find('"') {
-                            let token = LockToken(line[token_start..token_start + token_end].to_string());
-                            return Some(WalEntry::Unlock { token });
-                        }
-                    }
+                } else if entry_type == "unlock"
+                    && let Some(token_start) = line.find("\"token\":\"")
+                    && let Some(token_end) = line[token_start + 9..].find('"')
+                {
+                    let token =
+                        LockToken(line[token_start + 9..token_start + 9 + token_end].to_string());
+                    return Some(WalEntry::Unlock { token });
                 }
             }
         }
@@ -210,47 +205,51 @@ impl LockService {
         let get_u64 = |line: &str, field: &str| -> Option<u64> {
             let pattern = format!("\"{}\":", field);
             let start = line.find(&pattern)? + pattern.len();
-            let end = line[start..].find(',').or_else(|| line[start..].find('}'))?;
+            let end = line[start..]
+                .find(',')
+                .or_else(|| line[start..].find('}'))?;
             line[start..start + end].trim().parse().ok()
         };
         let get_u8 = |line: &str, field: &str| -> Option<u8> {
             let pattern = format!("\"{}\":", field);
             let start = line.find(&pattern)? + pattern.len();
-            let end = line[start..].find(',').or_else(|| line[start..].find('}'))?;
+            let end = line[start..]
+                .find(',')
+                .or_else(|| line[start..].find('}'))?;
             line[start..start + end].trim().parse().ok()
         };
 
-        let token = LockToken(get_field(line, "token").ok_or_else(|| {
+        let token = LockToken(get_field(line, "token").ok_or({
             Error::Validation(crate::error::ValidationError::InvalidField {
                 field: "wal token",
                 reason: "missing token",
             })
         })?);
-        let owner_uid = get_u64(line, "owner_uid").ok_or_else(|| {
+        let owner_uid = get_u64(line, "owner_uid").ok_or({
             Error::Validation(crate::error::ValidationError::InvalidField {
                 field: "wal owner_uid",
                 reason: "missing owner_uid",
             })
         })? as u32;
-        let lock_type = LockType::try_from(get_u8(line, "lock_type").ok_or_else(|| {
+        let lock_type = LockType::try_from(get_u8(line, "lock_type").ok_or({
             Error::Validation(crate::error::ValidationError::InvalidField {
                 field: "wal lock_type",
                 reason: "missing lock_type",
             })
         })?)?;
-        let lock_scope = LockScope::try_from(get_u8(line, "lock_scope").ok_or_else(|| {
+        let lock_scope = LockScope::try_from(get_u8(line, "lock_scope").ok_or({
             Error::Validation(crate::error::ValidationError::InvalidField {
                 field: "wal lock_scope",
                 reason: "missing lock_scope",
             })
         })?)?;
-        let depth = LockDepth::try_from(get_u8(line, "depth").ok_or_else(|| {
+        let depth = LockDepth::try_from(get_u8(line, "depth").ok_or({
             Error::Validation(crate::error::ValidationError::InvalidField {
                 field: "wal depth",
                 reason: "missing depth",
             })
         })?)?;
-        let path = get_field(line, "path").ok_or_else(|| {
+        let path = get_field(line, "path").ok_or({
             Error::Validation(crate::error::ValidationError::InvalidField {
                 field: "wal path",
                 reason: "missing path",
@@ -469,15 +468,10 @@ impl LockService {
 
         for (path, lock_list) in locks.iter() {
             // Check if this path matches the discovery path
-            let path_matches = if req.path == "*" || req.path == "/" {
-                true // Discover all locks
-            } else if path == &req.path {
-                true // Exact match
-            } else if req.path.ends_with('/') && path.starts_with(&req.path) {
-                true // Prefix match for collections
-            } else {
-                false
-            };
+            let path_matches = req.path == "*"
+                || req.path == "/"
+                || path == &req.path
+                || (req.path.ends_with('/') && path.starts_with(&req.path));
 
             if !path_matches {
                 continue;
@@ -564,6 +558,8 @@ struct StartupLock {
 pub struct Supervisor {
     /// Workers by OS uid.
     workers: Mutex<HashMap<PeerUid, WorkerInfo>>,
+    /// Active IPC connections to workers, keyed by uid.
+    worker_connections: Mutex<HashMap<PeerUid, std::os::unix::net::UnixStream>>,
     /// Per-user startup locks, created lazily.
     startup_locks: Mutex<HashMap<PeerUid, Arc<StartupLock>>>,
     /// Next correlation id for outbound IPC messages.
@@ -582,11 +578,16 @@ use std::sync::Arc;
 
 impl Supervisor {
     /// Create a new supervisor with the given platform spawner.
-    pub fn new(spawner: Box<dyn ProcessSpawner>, runtime_dir: PathBuf, worker_root: PathBuf) -> Self {
+    pub fn new(
+        spawner: Box<dyn ProcessSpawner>,
+        runtime_dir: PathBuf,
+        worker_root: PathBuf,
+    ) -> Self {
         let wal_dir = runtime_dir.join("wal");
         let lock_service = LockService::new(wal_dir).expect("failed to create lock service");
         Self {
             workers: Mutex::new(HashMap::new()),
+            worker_connections: Mutex::new(HashMap::new()),
             startup_locks: Mutex::new(HashMap::new()),
             next_corr_id: AtomicU64::new(1),
             spawner,
@@ -605,13 +606,25 @@ impl Supervisor {
         let uid = credentials.uid;
 
         // Fast path: worker already exists and can accept work.
-        {
+        let worker_info = {
             let registry = self.workers.lock().unwrap();
             if let Some(info) = registry.get(&uid)
                 && matches!(info.state, WorkerState::Running | WorkerState::Busy)
             {
-                return Ok(info.clone());
+                Some(WorkerInfo {
+                    uid: info.uid,
+                    state: info.state,
+                    socket_path: info.socket_path.clone(),
+                    generation: info.generation,
+                    last_completed: info.last_completed,
+                    connection: None,
+                })
+            } else {
+                None
             }
+        };
+        if let Some(info) = worker_info {
+            return Ok(info);
         }
 
         // Slow path: need to (re)start. Serialize per user.
@@ -620,13 +633,25 @@ impl Supervisor {
 
         // Re-check after acquiring the per-user lock (another request may
         // have started the worker while we waited).
-        {
+        let info = {
             let registry = self.workers.lock().unwrap();
             if let Some(info) = registry.get(&uid)
                 && matches!(info.state, WorkerState::Running | WorkerState::Busy)
             {
-                return Ok(info.clone());
+                Some(WorkerInfo {
+                    uid: info.uid,
+                    state: info.state,
+                    socket_path: info.socket_path.clone(),
+                    generation: info.generation,
+                    last_completed: info.last_completed,
+                    connection: None,
+                })
+            } else {
+                None
             }
+        };
+        if let Some(info) = info {
+            return Ok(info);
         }
 
         // Spawn a new worker. If spawning is not supported yet, return a
@@ -634,12 +659,13 @@ impl Supervisor {
         // placeholder socket path (for testing the registry logic).
         let socket_path = self.worker_socket_path(uid)?;
         let generation = self.next_generation();
-        let info = WorkerInfo {
+        let mut info = WorkerInfo {
             uid,
             state: WorkerState::Starting,
             socket_path,
             generation,
             last_completed: None,
+            connection: None,
         };
 
         // Build environment for the worker process.
@@ -652,8 +678,14 @@ impl Supervisor {
             (OsStr::new("HEARTH_WORKER_UID"), OsStr::new(&uid_str)),
             (OsStr::new("HEARTH_WORKER_GID"), OsStr::new(&gid_str)),
             (OsStr::new("HEARTH_WORKER_ROOT"), worker_home.as_os_str()),
-            (OsStr::new("HEARTH_SUPERVISOR_SOCKET"), supervisor_sock_path.as_os_str()),
-            (OsStr::new("HEARTH_RUNTIME_DIR"), OsStr::new(&runtime_dir_str)),
+            (
+                OsStr::new("HEARTH_SUPERVISOR_SOCKET"),
+                supervisor_sock_path.as_os_str(),
+            ),
+            (
+                OsStr::new("HEARTH_RUNTIME_DIR"),
+                OsStr::new(&runtime_dir_str),
+            ),
         ];
 
         // Attempt real spawn; if unsupported, keep the Starting placeholder.
@@ -667,19 +699,35 @@ impl Supervisor {
         ) {
             Ok(_child) => {
                 // Spawn succeeded; mark Running.
-                let mut info = info;
+                // Extract fields needed for return value before moving info.
+                let return_info = WorkerInfo {
+                    uid,
+                    state: WorkerState::Running,
+                    socket_path: info.socket_path.clone(),
+                    generation: info.generation,
+                    last_completed: info.last_completed,
+                    connection: None,
+                };
                 info.state = WorkerState::Running;
                 let mut registry = self.workers.lock().unwrap();
-                registry.insert(uid, info.clone());
-                Ok(info)
+                registry.insert(uid, info);
+                Ok(return_info)
             }
             Err(Error::Platform(PlatformError::NotSupported(_))) => {
                 // Spawning not implemented yet; keep Starting placeholder so
                 // registry logic can be tested. The worker will not actually
                 // exist until the platform adapter lands.
+                let return_info = WorkerInfo {
+                    uid,
+                    state: WorkerState::Starting,
+                    socket_path: info.socket_path.clone(),
+                    generation: info.generation,
+                    last_completed: info.last_completed,
+                    connection: None,
+                };
                 let mut registry = self.workers.lock().unwrap();
-                registry.insert(uid, info.clone());
-                Ok(info)
+                registry.insert(uid, info);
+                Ok(return_info)
             }
             Err(e) => Err(e),
         }
@@ -744,12 +792,35 @@ impl Supervisor {
 
     /// Look up a worker by uid without creating it.
     pub fn worker(&self, uid: PeerUid) -> Option<WorkerInfo> {
-        self.workers.lock().unwrap().get(&uid).cloned()
+        self.workers
+            .lock()
+            .unwrap()
+            .get(&uid)
+            .map(|info| WorkerInfo {
+                uid: info.uid,
+                state: info.state,
+                socket_path: info.socket_path.clone(),
+                generation: info.generation,
+                last_completed: info.last_completed,
+                connection: None,
+            })
     }
 
     /// All known workers (for tests and introspection).
     pub fn all_workers(&self) -> Vec<WorkerInfo> {
-        self.workers.lock().unwrap().values().cloned().collect()
+        self.workers
+            .lock()
+            .unwrap()
+            .values()
+            .map(|info| WorkerInfo {
+                uid: info.uid,
+                state: info.state,
+                socket_path: info.socket_path.clone(),
+                generation: info.generation,
+                last_completed: info.last_completed,
+                connection: None,
+            })
+            .collect()
     }
 
     /// Remove a worker from the registry (after confirmed termination).
@@ -811,6 +882,18 @@ impl Supervisor {
         &self.lock_service
     }
 
+    /// Register a worker's IPC connection.
+    pub fn register_worker_connection(&self, uid: PeerUid, stream: std::os::unix::net::UnixStream) {
+        let mut connections = self.worker_connections.lock().unwrap();
+        connections.insert(uid, stream);
+    }
+
+    /// Get a worker's IPC connection if available.
+    pub fn get_worker_connection(&self, uid: PeerUid) -> Option<std::os::unix::net::UnixStream> {
+        let mut connections = self.worker_connections.lock().unwrap();
+        connections.remove(&uid)
+    }
+
     /// Handle a ForwardRequest from the frontend: forward the contained Request
     /// to the appropriate worker and return the ForwardResponse.
     pub fn handle_forward_request(&self, req: ForwardRequest) -> ForwardResponse {
@@ -846,10 +929,10 @@ impl Supervisor {
             };
         }
 
-        // Connect to worker IPC socket
-        let stream = match UnixStream::connect(worker_info.socket_path.as_path()) {
-            Ok(s) => s,
-            Err(_) => {
+        // Get the worker's IPC connection
+        let stream = match self.get_worker_connection(target_uid) {
+            Some(s) => s,
+            None => {
                 return ForwardResponse {
                     correlation_id: req.correlation_id,
                     status: 4, // WorkerCrashed
@@ -874,6 +957,8 @@ impl Supervisor {
             }
         };
         if peer_creds.uid != target_uid {
+            // Connection is stale or invalid, remove it
+            let _ = self.worker_connections.lock().unwrap().remove(&target_uid);
             return ForwardResponse {
                 correlation_id: req.correlation_id,
                 status: 4, // WorkerCrashed
@@ -897,6 +982,7 @@ impl Supervisor {
             payload: req.request_payload,
         };
 
+        // Send the request to worker
         if ipc.send_frame(&request_frame).is_err() {
             let _ = self.set_idle(target_uid);
             return ForwardResponse {
@@ -945,6 +1031,9 @@ impl Supervisor {
             500
         };
 
+        // Put the connection back for reuse
+        self.register_worker_connection(target_uid, ipc.into_inner());
+
         ForwardResponse {
             correlation_id: req.correlation_id,
             status: 0, // OK
@@ -963,11 +1052,7 @@ impl Default for Supervisor {
         let runtime_dir = std::path::PathBuf::from("/run/hearth");
         let worker_root = std::path::PathBuf::from("/home");
         let spawner = LinuxProcessSpawner::new(worker_root.clone(), runtime_dir.clone());
-        Self::new(
-            Box::new(spawner),
-            runtime_dir,
-            worker_root,
-        )
+        Self::new(Box::new(spawner), runtime_dir, worker_root)
     }
 }
 
@@ -1171,8 +1256,7 @@ mod tests {
 
     #[test]
     fn lock_service_create_and_discover() {
-        use crate::ipc::{FrameId, LockDepth, LockRequest, LockScope, LockToken, LockType};
-        use std::time::Duration;
+        use crate::ipc::{FrameId, LockDepth, LockRequest, LockScope, LockType};
 
         let spawner = RecordingSpawner::new();
         let dir = tempdir().unwrap();
@@ -1299,8 +1383,8 @@ mod tests {
 
     #[test]
     fn lock_service_unlock() {
-        use crate::ipc::{FrameId, LockDepth, LockRequest, LockScope, LockType};
         use crate::ipc::UnlockRequest;
+        use crate::ipc::{FrameId, LockDepth, LockRequest, LockScope, LockType};
 
         let spawner = RecordingSpawner::new();
         let dir = tempdir().unwrap();
@@ -1347,8 +1431,8 @@ mod tests {
 
     #[test]
     fn lock_service_unlock_wrong_owner_fails() {
-        use crate::ipc::{FrameId, LockDepth, LockRequest, LockScope, LockType};
         use crate::ipc::UnlockRequest;
+        use crate::ipc::{FrameId, LockDepth, LockRequest, LockScope, LockType};
 
         let spawner = RecordingSpawner::new();
         let dir = tempdir().unwrap();

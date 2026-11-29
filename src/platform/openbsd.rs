@@ -44,9 +44,8 @@ fn getpeereid(fd: std::os::unix::io::RawFd) -> Result<(u32, u32), std::io::Error
 impl SocketPeer for UnixStream {
     fn peer_credentials(&self) -> Result<PeerCredentials, Error> {
         let fd = self.as_raw_fd();
-        let (uid, pid) = getpeereid(fd).map_err(|e| {
-            Error::Platform(PlatformError::CredentialsUnavailable(e))
-        })?;
+        let (uid, pid) = getpeereid(fd)
+            .map_err(|e| Error::Platform(PlatformError::CredentialsUnavailable(e)))?;
         // OpenBSD's getpeereid returns only uid and pid, not gid.
         // We use the same value for gid as a reasonable default; the primary
         // trust decision is based on uid. The supervisor binds the full
@@ -94,10 +93,12 @@ impl ProcessSpawner for OpenBSDProcessSpawner {
         let gid_val = gid.0;
 
         // Extract unveil paths from environment (set by supervisor)
-        let home_dir = env.iter()
+        let home_dir = env
+            .iter()
             .find(|(k, _)| k == "HEARTH_WORKER_ROOT")
             .map(|(_, v)| v.to_os_string());
-        let runtime_dir = env.iter()
+        let runtime_dir = env
+            .iter()
             .find(|(k, _)| k == "HEARTH_RUNTIME_DIR")
             .map(|(_, v)| v.to_os_string());
 
@@ -179,7 +180,9 @@ impl ProcessSpawner for OpenBSDProcessSpawner {
             });
         }
 
-        let child = cmd.spawn().map_err(|e| Error::Platform(PlatformError::SpawnFailed(e)))?;
+        let child = cmd
+            .spawn()
+            .map_err(|e| Error::Platform(PlatformError::SpawnFailed(e)))?;
         Ok(child)
     }
 }
@@ -212,7 +215,9 @@ impl OpenBSDSupervisorSandbox {
         // The string is a valid null-terminated C string.
         let rc = unsafe { libc::pledge(promises.as_ptr(), std::ptr::null()) };
         if rc != 0 {
-            return Err(Error::Platform(PlatformError::Io(std::io::Error::last_os_error())));
+            return Err(Error::Platform(PlatformError::Io(
+                std::io::Error::last_os_error(),
+            )));
         }
 
         // Unveil allowed paths for supervisor.
@@ -228,27 +233,36 @@ impl OpenBSDSupervisorSandbox {
         // Worker binary path - could be passed as parameter or use current exe
         let worker_bin = std::env::current_exe()
             .map_err(|_| Error::Platform(PlatformError::NotSupported("cannot get current exe")))?;
-        let worker_bin_c = CString::new(worker_bin.as_os_str().as_bytes())
-            .map_err(|_| Error::Platform(PlatformError::NotSupported("invalid worker binary path"))?);
+        let worker_bin_c = CString::new(worker_bin.as_os_str().as_bytes()).map_err(|_| {
+            Error::Platform(PlatformError::NotSupported("invalid worker binary path"))?
+        });
 
         // SAFETY: unveil restricts filesystem access. Paths are valid C strings.
         // Permissions: r=read, w=write, c=create, x=execute.
         let rc = unsafe { libc::unveil(runtime_c.as_ptr(), c"rwc".as_ptr()) };
         if rc != 0 {
-            return Err(Error::Platform(PlatformError::Io(std::io::Error::last_os_error())));
+            return Err(Error::Platform(PlatformError::Io(
+                std::io::Error::last_os_error(),
+            )));
         }
         let rc = unsafe { libc::unveil(wal_c.as_ptr(), c"rwc".as_ptr()) };
         if rc != 0 {
-            return Err(Error::Platform(PlatformError::Io(std::io::Error::last_os_error())));
+            return Err(Error::Platform(PlatformError::Io(
+                std::io::Error::last_os_error(),
+            )));
         }
         let rc = unsafe { libc::unveil(worker_bin_c.as_ptr(), c"x".as_ptr()) };
         if rc != 0 {
-            return Err(Error::Platform(PlatformError::Io(std::io::Error::last_os_error())));
+            return Err(Error::Platform(PlatformError::Io(
+                std::io::Error::last_os_error(),
+            )));
         }
         // Lock the unveil policy.
         let rc = unsafe { libc::unveil(std::ptr::null(), std::ptr::null()) };
         if rc != 0 {
-            return Err(Error::Platform(PlatformError::Io(std::io::Error::last_os_error())));
+            return Err(Error::Platform(PlatformError::Io(
+                std::io::Error::last_os_error(),
+            )));
         }
 
         Ok(())
@@ -272,7 +286,9 @@ impl OpenBSDWorkerSandbox {
         let promises = c"stdio rpath wpath cpath fattr unix recvfd";
         let rc = unsafe { libc::pledge(promises.as_ptr(), std::ptr::null()) };
         if rc != 0 {
-            return Err(Error::Platform(PlatformError::Io(std::io::Error::last_os_error())));
+            return Err(Error::Platform(PlatformError::Io(
+                std::io::Error::last_os_error(),
+            )));
         }
 
         // Convert paths to C strings.
@@ -284,17 +300,23 @@ impl OpenBSDWorkerSandbox {
         // Unveil home directory with read/write/create.
         let rc = unsafe { libc::unveil(home_c.as_ptr(), c"rwc".as_ptr()) };
         if rc != 0 {
-            return Err(Error::Platform(PlatformError::Io(std::io::Error::last_os_error())));
+            return Err(Error::Platform(PlatformError::Io(
+                std::io::Error::last_os_error(),
+            )));
         }
         // Unveil runtime directory for IPC socket (read/write, no create).
         let rc = unsafe { libc::unveil(runtime_c.as_ptr(), c"rw".as_ptr()) };
         if rc != 0 {
-            return Err(Error::Platform(PlatformError::Io(std::io::Error::last_os_error())));
+            return Err(Error::Platform(PlatformError::Io(
+                std::io::Error::last_os_error(),
+            )));
         }
         // Lock the unveil policy.
         let rc = unsafe { libc::unveil(std::ptr::null(), std::ptr::null()) };
         if rc != 0 {
-            return Err(Error::Platform(PlatformError::Io(std::io::Error::last_os_error())));
+            return Err(Error::Platform(PlatformError::Io(
+                std::io::Error::last_os_error(),
+            )));
         }
 
         Ok(())

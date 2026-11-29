@@ -6,11 +6,11 @@
 //! - `hearth worker` — run per-user worker (handles WebDAV requests)
 
 use hearth::frontend::{Frontend, FrontendConfig};
-use hearth::supervisor::Supervisor;
-use hearth::worker::{runtime_dir, supervisor_socket, Worker};
-use hearth::platform::{linux::LinuxProcessSpawner, SocketPeer};
 #[cfg(target_os = "openbsd")]
 use hearth::platform::openbsd::OpenBSDProcessSpawner;
+use hearth::platform::{SocketPeer, linux::LinuxProcessSpawner};
+use hearth::supervisor::Supervisor;
+use hearth::worker::{Worker, runtime_dir, supervisor_socket};
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -54,7 +54,10 @@ fn run_frontend() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     eprintln!("Starting Hearth frontend on {}", config.listen_addr);
-    eprintln!("Supervisor socket: {}", config.supervisor_socket.as_path().display());
+    eprintln!(
+        "Supervisor socket: {}",
+        config.supervisor_socket.as_path().display()
+    );
     eprintln!("Worker root: {}", config.worker_root.display());
 
     let mut frontend = Frontend::bind(config)?;
@@ -82,23 +85,33 @@ fn run_supervisor() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("Max workers: {}", max_workers);
 
     // Create runtime directory
-    std::fs::create_dir_all(&runtime_dir).map_err(|e| format!("failed to create runtime dir: {e}"))?;
-    std::fs::create_dir_all(runtime_dir.join("wal")).map_err(|e| format!("failed to create wal dir: {e}"))?;
+    std::fs::create_dir_all(&runtime_dir)
+        .map_err(|e| format!("failed to create runtime dir: {e}"))?;
+    std::fs::create_dir_all(runtime_dir.join("wal"))
+        .map_err(|e| format!("failed to create wal dir: {e}"))?;
 
     // Apply OpenBSD sandbox if on OpenBSD
     #[cfg(target_os = "openbsd")]
     {
         use hearth::platform::OpenBSDSupervisorSandbox;
-        OpenBSDSupervisorSandbox::apply(&runtime_dir).map_err(|e| format!("supervisor sandbox failed: {e}"))?;
+        OpenBSDSupervisorSandbox::apply(&runtime_dir)
+            .map_err(|e| format!("supervisor sandbox failed: {e}"))?;
     }
 
     // Create supervisor with platform-specific spawner
     #[cfg(target_os = "linux")]
-    let spawner: Box<dyn hearth::platform::ProcessSpawner> = Box::new(LinuxProcessSpawner::new(worker_root.clone(), runtime_dir.clone()));
+    let spawner: Box<dyn hearth::platform::ProcessSpawner> = Box::new(LinuxProcessSpawner::new(
+        worker_root.clone(),
+        runtime_dir.clone(),
+    ));
     #[cfg(target_os = "openbsd")]
     let spawner: Box<dyn hearth::platform::ProcessSpawner> = Box::new(OpenBSDProcessSpawner);
 
-    let supervisor = Supervisor::new(spawner, runtime_dir.clone(), worker_root.clone());
+    let supervisor = std::sync::Arc::new(Supervisor::new(
+        spawner,
+        runtime_dir.clone(),
+        worker_root.clone(),
+    ));
 
     // Bind supervisor socket
     let sock_path = runtime_dir.join("supervisor.sock");
@@ -121,17 +134,33 @@ fn run_supervisor() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         match listener.accept() {
             Ok((stream, _addr)) => {
-                // Verify peer credentials (should be frontend uid 0)
-                let creds = stream.peer_credentials()?;
-                if creds.uid.0 != 0 {
-                    eprintln!("Rejected connection from non-root uid: {}", creds.uid.0);
-                    continue;
-                }
+                // Verify peer credentials
+                let creds = match stream.peer_credentials() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("Failed to get peer credentials: {e}");
+                        continue;
+                    }
+                };
 
-                // For now, just log the connection
-                // In a full implementation, this would handle frontend requests
-                eprintln!("Frontend connected: pid={}", creds.pid.0);
-                drop(stream);
+                // Check if it's a frontend (uid 0) or worker connection
+                if creds.uid.0 == 0 {
+                    // Frontend connection - handle in a separate thread
+                    let supervisor = std::sync::Arc::clone(&supervisor);
+                    std::thread::spawn(move || {
+                        if let Err(e) = handle_frontend_connection(supervisor, stream) {
+                            eprintln!("Frontend connection error: {e}");
+                        }
+                    });
+                } else {
+                    // Worker connection - register it
+                    let uid = hearth::platform::PeerUid(creds.uid.0);
+                    eprintln!("Worker connected: uid={}, pid={}", uid.0, creds.pid.0);
+                    supervisor.register_worker_connection(uid, stream);
+
+                    // The worker will send a Notification (Busy/Idle) to confirm
+                    // We could read it here, but for now just register the connection
+                }
             }
             Err(e) => {
                 eprintln!("Accept error: {e}");
@@ -140,14 +169,98 @@ fn run_supervisor() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+fn handle_frontend_connection(
+    supervisor: std::sync::Arc<Supervisor>,
+    stream: std::os::unix::net::UnixStream,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use hearth::ipc::messages::ForwardRequest;
+    use hearth::ipc::{Frame, IpcConnection, MessageKind};
+
+    let mut ipc = IpcConnection::new(stream);
+
+    loop {
+        let frame = match ipc.recv_frame() {
+            Ok(f) => f,
+            Err(hearth::error::Error::Framing(
+                hearth::error::IpcFramingError::ConnectionClosed,
+            )) => {
+                break;
+            }
+            Err(e) => {
+                return Err(e.into());
+            }
+        };
+
+        let kind: MessageKind = frame.kind.try_into()?;
+
+        match kind {
+            MessageKind::ForwardRequest => {
+                let req = ForwardRequest::from_frame(&frame)?;
+                let resp = supervisor.handle_forward_request(req);
+                let resp_frame = resp.into_frame()?;
+                if let Err(e) = ipc.send_frame(&resp_frame) {
+                    eprintln!("Failed to send ForwardResponse: {e}");
+                    break;
+                }
+            }
+            MessageKind::LockRequest => {
+                let req = hearth::ipc::LockRequest::from_frame(&frame)?;
+                let resp = supervisor.handle_lock(req);
+                let resp_frame = resp.into_frame()?;
+                if let Err(e) = ipc.send_frame(&resp_frame) {
+                    eprintln!("Failed to send LockResponse: {e}");
+                    break;
+                }
+            }
+            MessageKind::UnlockRequest => {
+                let req = hearth::ipc::UnlockRequest::from_frame(&frame)?;
+                let resp = supervisor.handle_unlock(req);
+                let resp_frame = resp.into_frame()?;
+                if let Err(e) = ipc.send_frame(&resp_frame) {
+                    eprintln!("Failed to send UnlockResponse: {e}");
+                    break;
+                }
+            }
+            MessageKind::LockDiscoveryRequest => {
+                let req = hearth::ipc::LockDiscoveryRequest::from_frame(&frame)?;
+                let resp = supervisor.handle_lock_discovery(req);
+                let resp_frame = resp.into_frame()?;
+                if let Err(e) = ipc.send_frame(&resp_frame) {
+                    eprintln!("Failed to send LockDiscoveryResponse: {e}");
+                    break;
+                }
+            }
+            _ => {
+                eprintln!("Unexpected message kind from frontend: {:?}", kind);
+                // Send error response - construct frame manually
+                let error_frame = Frame::new(MessageKind::Response.into(), frame.correlation_id, {
+                    let mut payload = Vec::new();
+                    // Response encoding: status_code (u16) + header_count (u16) + headers + body_len (u32) + body
+                    payload.extend_from_slice(&400u16.to_be_bytes()); // status code
+                    payload.extend_from_slice(&0u16.to_be_bytes()); // header count
+                    payload.extend_from_slice(
+                        &(b"Unexpected message type".len() as u32).to_be_bytes(),
+                    ); // body len
+                    payload.extend_from_slice(b"Unexpected message type"); // body
+                    payload
+                })
+                .expect("error frame construction failed");
+                if ipc.send_frame(&error_frame).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn run_worker() -> Result<(), Box<dyn std::error::Error>> {
     // Worker configuration from environment (set by supervisor at spawn)
-    let uid_str = env::var("HEARTH_WORKER_UID")
-        .map_err(|_| "HEARTH_WORKER_UID not set")?;
+    let uid_str = env::var("HEARTH_WORKER_UID").map_err(|_| "HEARTH_WORKER_UID not set")?;
     let uid: u32 = uid_str.parse().map_err(|_| "invalid HEARTH_WORKER_UID")?;
 
-    let gid_str = env::var("HEARTH_WORKER_GID")
-        .map_err(|_| "HEARTH_WORKER_GID not set")?;
+    let gid_str = env::var("HEARTH_WORKER_GID").map_err(|_| "HEARTH_WORKER_GID not set")?;
     let gid: u32 = gid_str.parse().map_err(|_| "invalid HEARTH_WORKER_GID")?;
 
     let root = env::var("HEARTH_WORKER_ROOT")
@@ -158,8 +271,14 @@ fn run_worker() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| hearth::ipc::SocketPath::new(s).map_err(|e| e.to_string()))
         .map_err(|_| "HEARTH_SUPERVISOR_SOCKET not set")??;
 
-    eprintln!("Starting Hearth worker for uid={uid} gid={gid} root={}", root.display());
-    eprintln!("Connecting to supervisor at {}", socket_path.as_path().display());
+    eprintln!(
+        "Starting Hearth worker for uid={uid} gid={gid} root={}",
+        root.display()
+    );
+    eprintln!(
+        "Connecting to supervisor at {}",
+        socket_path.as_path().display()
+    );
 
     // Verify we're running as the expected user (defense in depth)
     #[cfg(target_os = "linux")]
@@ -167,7 +286,9 @@ fn run_worker() -> Result<(), Box<dyn std::error::Error>> {
         let actual_uid = unsafe { libc::getuid() };
         let actual_gid = unsafe { libc::getgid() };
         if actual_uid != uid || actual_gid != gid {
-            eprintln!("WARNING: Worker running as uid={actual_uid} gid={actual_gid}, expected uid={uid} gid={gid}");
+            eprintln!(
+                "WARNING: Worker running as uid={actual_uid} gid={actual_gid}, expected uid={uid} gid={gid}"
+            );
         }
     }
 
@@ -180,7 +301,16 @@ fn run_worker() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| format!("worker sandbox failed: {e}"))?;
     }
 
-    let mut worker = Worker::connect(uid, root, &socket_path)?;
+    // Apply Linux sandbox (seccomp + landlock) if on Linux
+    #[cfg(target_os = "linux")]
+    {
+        use hearth::platform::linux_sandbox::LinuxWorkerSandbox;
+        let runtime_dir = runtime_dir();
+        LinuxWorkerSandbox::apply(&root, &runtime_dir)
+            .map_err(|e| format!("worker sandbox failed: {e}"))?;
+    }
+
+    let worker = Worker::connect(uid, root, &socket_path)?;
     worker.run()?;
 
     Ok(())

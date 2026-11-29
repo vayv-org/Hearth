@@ -8,8 +8,7 @@
 
 use crate::error::{Error, ValidationError};
 use crate::filesystem::{ResourceProperties, ResourceType, SafePath, validated_path};
-use crate::ipc::{FrameId, IpcConnection, SocketPath};
-use crate::ipc::{MessageKind, Notification, Request, Response};
+use crate::ipc::{FrameId, IpcConnection, Notification, Request, Response, SocketPath};
 use crate::lock_service::{LockDepth, LockManager, LockOwner, LockScope, LockToken, LockType};
 use crate::platform::SocketPeer;
 use std::fs;
@@ -42,10 +41,12 @@ impl Worker {
         // Verify the peer is the supervisor (AGENTS.md rule 6).
         let creds = stream.peer_credentials()?;
         if creds.uid.0 != 0 {
-            return Err(Error::Validation(crate::error::ValidationError::InvalidField {
-                field: "peer uid",
-                reason: "expected supervisor (uid 0)",
-            }));
+            return Err(Error::Validation(
+                crate::error::ValidationError::InvalidField {
+                    field: "peer uid",
+                    reason: "expected supervisor (uid 0)",
+                },
+            ));
         }
 
         Ok(Self {
@@ -155,13 +156,16 @@ impl Worker {
         }
 
         // Check locks
-        if let Some(lock) = self.lock_manager.check_lock_conflict(&request.path, LockScope::Shared) {
+        if let Some(lock) = self
+            .lock_manager
+            .check_lock_conflict(&request.path, LockScope::Shared)
+        {
             return Ok(Response::new(request.correlation_id, 423, Vec::new())
                 .with_header("lock-token", &lock.token.0));
         }
 
         let props = ResourceProperties::from_metadata(&meta, safe.resolved());
-        let mut file = safe.open(&fs::OpenOptions::new().read(true))?;
+        let mut file = safe.open(fs::OpenOptions::new().read(true))?;
 
         let mut resp = Response::new(request.correlation_id, 200, Vec::new());
         if let Some(cl) = props.content_length {
@@ -179,12 +183,12 @@ impl Worker {
         resp = resp.with_header("accept-ranges", "bytes");
 
         // Handle Range header
-        if let Some(range) = request.headers.get("range") {
-            if let Some(body) = self.handle_range(&mut file, &meta, range)? {
-                resp.status_code = 206;
-                resp.body = body;
-                return Ok(resp);
-            }
+        if let Some(range) = request.headers.get("range")
+            && let Some(body) = self.handle_range(&mut file, &meta, range)?
+        {
+            resp.status_code = 206;
+            resp.body = body;
+            return Ok(resp);
         }
 
         if request.method == "HEAD" {
@@ -198,39 +202,54 @@ impl Worker {
         Ok(resp)
     }
 
-    fn handle_range(&self, file: &mut fs::File, meta: &fs::Metadata, range: &str) -> Result<Option<Vec<u8>>, Error> {
+    fn handle_range(
+        &self,
+        file: &mut fs::File,
+        meta: &fs::Metadata,
+        range: &str,
+    ) -> Result<Option<Vec<u8>>, Error> {
         // Parse "bytes=start-end" or "bytes=start-" or "bytes=-suffix"
-        let range = range.strip_prefix("bytes=").ok_or_else(|| Error::Validation(ValidationError::InvalidField {
-            field: "range",
-            reason: "unsupported range unit",
-        }))?;
+        let range = range.strip_prefix("bytes=").ok_or({
+            Error::Validation(ValidationError::InvalidField {
+                field: "range",
+                reason: "unsupported range unit",
+            })
+        })?;
 
         let file_size = meta.len();
         let (start, end) = if let Some((s, e)) = range.split_once('-') {
             if s.is_empty() {
                 // suffix: -N means last N bytes
-                let suffix: u64 = e.parse().map_err(|_| Error::Validation(ValidationError::InvalidField {
-                    field: "range",
-                    reason: "invalid suffix",
-                }))?;
+                let suffix: u64 = e.parse().map_err(|_| {
+                    Error::Validation(ValidationError::InvalidField {
+                        field: "range",
+                        reason: "invalid suffix",
+                    })
+                })?;
                 let start = file_size.saturating_sub(suffix);
                 (start, file_size - 1)
             } else if e.is_empty() {
                 // start to end
-                let start: u64 = s.parse().map_err(|_| Error::Validation(ValidationError::InvalidField {
-                    field: "range",
-                    reason: "invalid start",
-                }))?;
+                let start: u64 = s.parse().map_err(|_| {
+                    Error::Validation(ValidationError::InvalidField {
+                        field: "range",
+                        reason: "invalid start",
+                    })
+                })?;
                 (start, file_size - 1)
             } else {
-                let start: u64 = s.parse().map_err(|_| Error::Validation(ValidationError::InvalidField {
-                    field: "range",
-                    reason: "invalid start",
-                }))?;
-                let end: u64 = e.parse().map_err(|_| Error::Validation(ValidationError::InvalidField {
-                    field: "range",
-                    reason: "invalid end",
-                }))?;
+                let start: u64 = s.parse().map_err(|_| {
+                    Error::Validation(ValidationError::InvalidField {
+                        field: "range",
+                        reason: "invalid start",
+                    })
+                })?;
+                let end: u64 = e.parse().map_err(|_| {
+                    Error::Validation(ValidationError::InvalidField {
+                        field: "range",
+                        reason: "invalid end",
+                    })
+                })?;
                 (start, end.min(file_size - 1))
             }
         } else {
@@ -254,7 +273,10 @@ impl Worker {
         let safe = self.resolve(&request.path)?;
 
         // Check locks (exclusive needed for write)
-        if let Some(lock) = self.lock_manager.check_lock_conflict(&request.path, LockScope::Exclusive) {
+        if let Some(lock) = self
+            .lock_manager
+            .check_lock_conflict(&request.path, LockScope::Exclusive)
+        {
             return Ok(Response::new(request.correlation_id, 423, Vec::new())
                 .with_header("lock-token", &lock.token.0));
         }
@@ -264,7 +286,12 @@ impl Worker {
             fs::create_dir_all(parent).map_err(Error::Io)?;
         }
 
-        let mut file = safe.open(&fs::OpenOptions::new().write(true).create(true).truncate(true))?;
+        let mut file = safe.open(
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true),
+        )?;
         file.write_all(&request.body).map_err(Error::Io)?;
         file.flush().map_err(Error::Io)?;
 
@@ -273,7 +300,10 @@ impl Worker {
 
         Ok(Response::new(request.correlation_id, 201, Vec::new())
             .with_header("etag", props.etag.as_deref().unwrap_or(""))
-            .with_header("last-modified", props.last_modified.as_deref().unwrap_or("")))
+            .with_header(
+                "last-modified",
+                props.last_modified.as_deref().unwrap_or(""),
+            ))
     }
 
     // --- DELETE --------------------------------------------------------------
@@ -282,26 +312,35 @@ impl Worker {
         let safe = self.resolve(&request.path)?;
 
         // Check locks
-        if let Some(lock) = self.lock_manager.check_lock_conflict(&request.path, LockScope::Exclusive) {
+        if let Some(lock) = self
+            .lock_manager
+            .check_lock_conflict(&request.path, LockScope::Exclusive)
+        {
             return Ok(Response::new(request.correlation_id, 423, Vec::new())
                 .with_header("lock-token", &lock.token.0));
         }
 
-        let meta = safe.symlink_metadata().map_err(|_| Error::Validation(ValidationError::InvalidField {
-            field: "path",
-            reason: "not found",
-        }))?;
+        let meta = safe.symlink_metadata().map_err(|_| {
+            Error::Validation(ValidationError::InvalidField {
+                field: "path",
+                reason: "not found",
+            })
+        })?;
 
         if meta.is_dir() {
             // WebDAV: DELETE on collection removes it only if empty (or with Depth: infinity)
-            let depth = request.headers.get("depth").cloned().unwrap_or_else(|| "infinity".to_string());
+            let depth = request
+                .headers
+                .get("depth")
+                .cloned()
+                .unwrap_or_else(|| "infinity".to_string());
             if depth == "infinity" {
-                fs::remove_dir_all(safe.resolved()).map_err(Error::from)?;
+                fs::remove_dir_all(safe.resolved()).map_err(Error::Io)?;
             } else {
-                safe.remove_dir().map_err(Error::from)?;
+                safe.remove_dir()?;
             }
         } else {
-            safe.remove_file().map_err(Error::from)?;
+            safe.remove_file()?;
         }
 
         Ok(Response::new(request.correlation_id, 204, Vec::new()))
@@ -313,7 +352,10 @@ impl Worker {
         let safe = self.resolve(&request.path)?;
 
         // Check locks
-        if let Some(lock) = self.lock_manager.check_lock_conflict(&request.path, LockScope::Exclusive) {
+        if let Some(lock) = self
+            .lock_manager
+            .check_lock_conflict(&request.path, LockScope::Exclusive)
+        {
             return Ok(Response::new(request.correlation_id, 423, Vec::new())
                 .with_header("lock-token", &lock.token.0));
         }
@@ -329,20 +371,28 @@ impl Worker {
     // --- COPY ----------------------------------------------------------------
 
     fn handle_copy(&mut self, request: Request) -> Result<Response, Error> {
-        let destination = request.headers.get("destination").ok_or_else(|| Error::Validation(ValidationError::InvalidField {
-            field: "destination header",
-            reason: "missing",
-        }))?;
+        let destination = request.headers.get("destination").ok_or({
+            Error::Validation(ValidationError::InvalidField {
+                field: "destination header",
+                reason: "missing",
+            })
+        })?;
 
         let src = self.resolve(&request.path)?;
         let dst = self.resolve(destination)?;
 
         // Check locks on source (shared) and destination (exclusive)
-        if let Some(lock) = self.lock_manager.check_lock_conflict(&request.path, LockScope::Shared) {
+        if let Some(lock) = self
+            .lock_manager
+            .check_lock_conflict(&request.path, LockScope::Shared)
+        {
             return Ok(Response::new(request.correlation_id, 423, Vec::new())
                 .with_header("lock-token", &lock.token.0));
         }
-        if let Some(lock) = self.lock_manager.check_lock_conflict(destination, LockScope::Exclusive) {
+        if let Some(lock) = self
+            .lock_manager
+            .check_lock_conflict(destination, LockScope::Exclusive)
+        {
             return Ok(Response::new(request.correlation_id, 423, Vec::new())
                 .with_header("lock-token", &lock.token.0));
         }
@@ -351,7 +401,11 @@ impl Worker {
             return Ok(Response::new(request.correlation_id, 404, Vec::new()));
         }
 
-        let overwrite = request.headers.get("overwrite").map(|v| v == "T" || v == "true").unwrap_or(true);
+        let overwrite = request
+            .headers
+            .get("overwrite")
+            .map(|v| v == "T" || v == "true")
+            .unwrap_or(true);
         if dst.exists() && !overwrite {
             return Ok(Response::new(request.correlation_id, 412, Vec::new())); // Precondition Failed
         }
@@ -373,20 +427,28 @@ impl Worker {
     // --- MOVE ----------------------------------------------------------------
 
     fn handle_move(&mut self, request: Request) -> Result<Response, Error> {
-        let destination = request.headers.get("destination").ok_or_else(|| Error::Validation(ValidationError::InvalidField {
-            field: "destination header",
-            reason: "missing",
-        }))?;
+        let destination = request.headers.get("destination").ok_or({
+            Error::Validation(ValidationError::InvalidField {
+                field: "destination header",
+                reason: "missing",
+            })
+        })?;
 
         let src = self.resolve(&request.path)?;
         let dst = self.resolve(destination)?;
 
         // Check locks on both
-        if let Some(lock) = self.lock_manager.check_lock_conflict(&request.path, LockScope::Exclusive) {
+        if let Some(lock) = self
+            .lock_manager
+            .check_lock_conflict(&request.path, LockScope::Exclusive)
+        {
             return Ok(Response::new(request.correlation_id, 423, Vec::new())
                 .with_header("lock-token", &lock.token.0));
         }
-        if let Some(lock) = self.lock_manager.check_lock_conflict(destination, LockScope::Exclusive) {
+        if let Some(lock) = self
+            .lock_manager
+            .check_lock_conflict(destination, LockScope::Exclusive)
+        {
             return Ok(Response::new(request.correlation_id, 423, Vec::new())
                 .with_header("lock-token", &lock.token.0));
         }
@@ -395,7 +457,11 @@ impl Worker {
             return Ok(Response::new(request.correlation_id, 404, Vec::new()));
         }
 
-        let overwrite = request.headers.get("overwrite").map(|v| v == "T" || v == "true").unwrap_or(true);
+        let overwrite = request
+            .headers
+            .get("overwrite")
+            .map(|v| v == "T" || v == "true")
+            .unwrap_or(true);
         if dst.exists() && !overwrite {
             return Ok(Response::new(request.correlation_id, 412, Vec::new()));
         }
@@ -413,18 +479,27 @@ impl Worker {
 
     fn handle_propfind(&mut self, request: Request) -> Result<Response, Error> {
         let safe = self.resolve(&request.path)?;
-        let meta = safe.symlink_metadata().map_err(|_| Error::Validation(ValidationError::InvalidField {
-            field: "path",
-            reason: "not found",
-        }))?;
+        let meta = safe.symlink_metadata().map_err(|_| {
+            Error::Validation(ValidationError::InvalidField {
+                field: "path",
+                reason: "not found",
+            })
+        })?;
 
         // Check locks (shared)
-        if let Some(lock) = self.lock_manager.check_lock_conflict(&request.path, LockScope::Shared) {
+        if let Some(lock) = self
+            .lock_manager
+            .check_lock_conflict(&request.path, LockScope::Shared)
+        {
             return Ok(Response::new(request.correlation_id, 423, Vec::new())
                 .with_header("lock-token", &lock.token.0));
         }
 
-        let depth = request.headers.get("depth").cloned().unwrap_or_else(|| "infinity".to_string());
+        let depth = request
+            .headers
+            .get("depth")
+            .cloned()
+            .unwrap_or_else(|| "infinity".to_string());
         let props = ResourceProperties::from_metadata(&meta, safe.resolved());
 
         let mut body = String::new();
@@ -438,7 +513,11 @@ impl Worker {
                 let entry_path = entry.path();
                 let entry_meta = entry.metadata().map_err(Error::Io)?;
                 let entry_props = ResourceProperties::from_metadata(&entry_meta, &entry_path);
-                let rel_path = format!("{}/{}", request.path.trim_end_matches('/'), entry.file_name().to_string_lossy());
+                let rel_path = format!(
+                    "{}/{}",
+                    request.path.trim_end_matches('/'),
+                    entry.file_name().to_string_lossy()
+                );
                 body.push_str(&self.mk_response(&rel_path, &entry_props));
             }
         } else {
@@ -454,13 +533,22 @@ impl Worker {
 
     fn mk_response(&self, href: &str, props: &ResourceProperties) -> String {
         let mut s = String::new();
-        s.push_str(&format!(r#"<D:response><D:href>{}</D:href><D:propstat><D:prop>"#, href));
-        s.push_str(&format!(r#"<D:resourcetype>{}</D:resourcetype>"#, match props.resource_type {
-            ResourceType::Collection => r#"<D:collection/>"#,
-            ResourceType::File => "",
-        }));
+        s.push_str(&format!(
+            r#"<D:response><D:href>{}</D:href><D:propstat><D:prop>"#,
+            href
+        ));
+        s.push_str(&format!(
+            r#"<D:resourcetype>{}</D:resourcetype>"#,
+            match props.resource_type {
+                ResourceType::Collection => r#"<D:collection/>"#,
+                ResourceType::File => "",
+            }
+        ));
         if let Some(cl) = props.content_length {
-            s.push_str(&format!(r#"<D:getcontentlength>{}</D:getcontentlength>"#, cl));
+            s.push_str(&format!(
+                r#"<D:getcontentlength>{}</D:getcontentlength>"#,
+                cl
+            ));
         }
         if let Some(lm) = &props.last_modified {
             s.push_str(&format!(r#"<D:getlastmodified>{}</D:getlastmodified>"#, lm));
@@ -489,13 +577,19 @@ impl Worker {
 
     fn handle_lock(&mut self, request: Request) -> Result<Response, Error> {
         let safe = self.resolve(&request.path)?;
-        let depth = request.headers.get("depth").and_then(|d| match d.as_str() {
-            "0" => Some(LockDepth::Zero),
-            "infinity" => Some(LockDepth::Infinity),
-            _ => None,
-        }).unwrap_or(LockDepth::Infinity);
+        let depth = request
+            .headers
+            .get("depth")
+            .and_then(|d| match d.as_str() {
+                "0" => Some(LockDepth::Zero),
+                "infinity" => Some(LockDepth::Infinity),
+                _ => None,
+            })
+            .unwrap_or(LockDepth::Infinity);
 
-        let timeout = request.headers.get("timeout")
+        let timeout = request
+            .headers
+            .get("timeout")
             .and_then(|t| t.strip_prefix("Second-"))
             .and_then(|s| s.parse::<u64>().ok())
             .map(Duration::from_secs);
@@ -539,11 +633,12 @@ impl Worker {
     // --- UNLOCK --------------------------------------------------------------
 
     fn handle_unlock(&mut self, request: Request) -> Result<Response, Error> {
-        let token_str = request.headers.get("lock-token")
-            .ok_or_else(|| Error::Validation(ValidationError::InvalidField {
+        let token_str = request.headers.get("lock-token").ok_or({
+            Error::Validation(ValidationError::InvalidField {
                 field: "lock-token header",
                 reason: "missing",
-            }))?;
+            })
+        })?;
         // Parse <opaquelocktoken:...>
         let token = token_str.trim_start_matches('<').trim_end_matches('>');
         let token = LockToken(token.to_string());
@@ -609,19 +704,6 @@ impl Response {
     }
 }
 
-impl Request {
-    fn new(_kind: MessageKind, corr_id: FrameId, _root: PathBuf) -> Self {
-        Self {
-            correlation_id: corr_id,
-            principal_uid: 0,
-            method: String::new(),
-            path: String::new(),
-            headers: Default::default(),
-            body: Vec::new(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,9 +716,7 @@ mod tests {
         Worker {
             uid: 1000,
             root,
-            connection: IpcConnection::new(
-                UnixStream::pair().map(|(a, _)| a).expect("socketpair"),
-            ),
+            connection: IpcConnection::new(UnixStream::pair().map(|(a, _)| a).expect("socketpair")),
             next_corr_id: FrameId(1),
             lock_manager: LockManager::new(),
         }
@@ -860,7 +940,12 @@ mod tests {
         };
         let resp = worker.handle_request(req);
         assert_eq!(resp.status_code, 207);
-        assert!(resp.headers.get("content-type").unwrap().contains("application/xml"));
+        assert!(
+            resp.headers
+                .get("content-type")
+                .unwrap()
+                .contains("application/xml")
+        );
         let body = String::from_utf8(resp.body).unwrap();
         assert!(body.contains("<D:multistatus"));
         assert!(body.contains("file.txt"));

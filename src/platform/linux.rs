@@ -148,13 +148,16 @@ impl ProcessSpawner for LinuxProcessSpawner {
                 crate::platform::linux_sandbox::LinuxWorkerSandbox::apply(
                     &worker_home,
                     &runtime_dir,
-                ).map_err(std::io::Error::other)?;
+                )
+                .map_err(std::io::Error::other)?;
 
                 Ok(())
             });
         }
 
-        let child = cmd.spawn().map_err(|e| Error::Platform(PlatformError::SpawnFailed(e)))?;
+        let child = cmd
+            .spawn()
+            .map_err(|e| Error::Platform(PlatformError::SpawnFailed(e)))?;
         Ok(child)
     }
 }

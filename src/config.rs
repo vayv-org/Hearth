@@ -5,13 +5,12 @@
 use crate::error::{Error, ValidationError};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::time::Duration;
 
 const DEFAULT_CONFIG_PATH: &str = "/etc/hearth/hearth.toml";
 
 // --- Config structures -------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Config {
     pub server: ServerConfig,
     pub supervisor: SupervisorConfig,
@@ -29,19 +28,21 @@ impl Config {
         let mut config = Config::default();
 
         // Load from file if exists
-        let config_path = std::env::var("HEARTH_CONFIG")
-            .unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
+        let config_path =
+            std::env::var("HEARTH_CONFIG").unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
         if std::path::Path::new(&config_path).exists() {
-            let content = std::fs::read_to_string(&config_path)
-                .map_err(|e| Error::Validation(ValidationError::InvalidField {
+            let content = std::fs::read_to_string(&config_path).map_err(|_e| {
+                Error::Validation(ValidationError::InvalidField {
                     field: "config file",
                     reason: "failed to read config",
-                }))?;
-            let file_config: Config = toml::from_str(&content)
-                .map_err(|e| Error::Validation(ValidationError::InvalidField {
+                })
+            })?;
+            let file_config: Config = toml::from_str(&content).map_err(|_e| {
+                Error::Validation(ValidationError::InvalidField {
                     field: "config file",
                     reason: "failed to parse TOML",
-                }))?;
+                })
+            })?;
             config.merge(file_config);
         }
 
@@ -68,6 +69,7 @@ impl Config {
         macro_rules! env_override {
             ($target:expr, $env:expr, $parse:expr) => {
                 if let Ok(val) = std::env::var($env) {
+                    #[allow(irrefutable_let_patterns)]
                     if let Ok(parsed) = $parse(&val) {
                         $target = parsed;
                     }
@@ -77,6 +79,7 @@ impl Config {
         macro_rules! env_override_opt {
             ($target:expr, $env:expr, $parse:expr) => {
                 if let Ok(val) = std::env::var($env) {
+                    #[allow(irrefutable_let_patterns)]
                     if let Ok(parsed) = $parse(&val) {
                         $target = Some(parsed);
                     }
@@ -106,54 +109,145 @@ impl Config {
         }
 
         // Server
-        env_override!(self.server.listen_addr, "HEARTH_SERVER_LISTEN_ADDR", |v: &str| v.parse::<String>());
-        env_override!(self.server.max_body_size, "HEARTH_SERVER_MAX_BODY_SIZE", |v: &str| v.parse::<usize>());
-        env_override!(self.server.request_timeout, "HEARTH_SERVER_REQUEST_TIMEOUT", |v: &str| v.parse::<u64>());
-        env_override!(self.server.keep_alive, "HEARTH_SERVER_KEEP_ALIVE", |v: &str| v.parse::<bool>());
+        env_override!(
+            self.server.listen_addr,
+            "HEARTH_SERVER_LISTEN_ADDR",
+            |v: &str| v.parse::<String>()
+        );
+        env_override!(
+            self.server.max_body_size,
+            "HEARTH_SERVER_MAX_BODY_SIZE",
+            |v: &str| v.parse::<usize>()
+        );
+        env_override!(
+            self.server.request_timeout,
+            "HEARTH_SERVER_REQUEST_TIMEOUT",
+            |v: &str| v.parse::<u64>()
+        );
+        env_override!(
+            self.server.keep_alive,
+            "HEARTH_SERVER_KEEP_ALIVE",
+            |v: &str| v.parse::<bool>()
+        );
 
         // Supervisor
         env_override_path!(self.supervisor.runtime_dir, "HEARTH_SUPERVISOR_RUNTIME_DIR");
         env_override_path!(self.supervisor.worker_root, "HEARTH_SUPERVISOR_WORKER_ROOT");
-        env_override_opt!(self.supervisor.max_workers, "HEARTH_SUPERVISOR_MAX_WORKERS", |v: &str| v.parse::<usize>());
-        env_override!(self.supervisor.idle_timeout, "HEARTH_SUPERVISOR_IDLE_TIMEOUT", |v: &str| v.parse::<u64>());
-        env_override!(self.supervisor.spawn_timeout, "HEARTH_SUPERVISOR_SPAWN_TIMEOUT", |v: &str| v.parse::<u64>());
+        env_override_opt!(
+            self.supervisor.max_workers,
+            "HEARTH_SUPERVISOR_MAX_WORKERS",
+            |v: &str| v.parse::<usize>()
+        );
+        env_override!(
+            self.supervisor.idle_timeout,
+            "HEARTH_SUPERVISOR_IDLE_TIMEOUT",
+            |v: &str| v.parse::<u64>()
+        );
+        env_override!(
+            self.supervisor.spawn_timeout,
+            "HEARTH_SUPERVISOR_SPAWN_TIMEOUT",
+            |v: &str| v.parse::<u64>()
+        );
 
         // Worker
-        env_override!(self.worker.request_timeout, "HEARTH_WORKER_REQUEST_TIMEOUT", |v: &str| v.parse::<u64>());
-        env_override!(self.worker.max_concurrent_requests, "HEARTH_WORKER_MAX_CONCURRENT", |v: &str| v.parse::<usize>());
-        env_override!(self.worker.request_queue_size, "HEARTH_WORKER_QUEUE_SIZE", |v: &str| v.parse::<usize>());
+        env_override!(
+            self.worker.request_timeout,
+            "HEARTH_WORKER_REQUEST_TIMEOUT",
+            |v: &str| v.parse::<u64>()
+        );
+        env_override!(
+            self.worker.max_concurrent_requests,
+            "HEARTH_WORKER_MAX_CONCURRENT",
+            |v: &str| v.parse::<usize>()
+        );
+        env_override!(
+            self.worker.request_queue_size,
+            "HEARTH_WORKER_QUEUE_SIZE",
+            |v: &str| v.parse::<usize>()
+        );
 
         // Lock service
-        env_override!(self.lock_service.wal_fsync, "HEARTH_LOCK_WAL_FSYNC", |v: &str| v.parse::<bool>());
-        env_override!(self.lock_service.cleanup_interval, "HEARTH_LOCK_CLEANUP_INTERVAL", |v: &str| v.parse::<u64>());
-        env_override!(self.lock_service.max_locks_per_user, "HEARTH_LOCK_MAX_PER_USER", |v: &str| v.parse::<usize>());
-        env_override!(self.lock_service.max_lock_depth, "HEARTH_LOCK_MAX_DEPTH", |v: &str| v.parse::<usize>());
+        env_override!(
+            self.lock_service.wal_fsync,
+            "HEARTH_LOCK_WAL_FSYNC",
+            |v: &str| v.parse::<bool>()
+        );
+        env_override!(
+            self.lock_service.cleanup_interval,
+            "HEARTH_LOCK_CLEANUP_INTERVAL",
+            |v: &str| v.parse::<u64>()
+        );
+        env_override!(
+            self.lock_service.max_locks_per_user,
+            "HEARTH_LOCK_MAX_PER_USER",
+            |v: &str| v.parse::<usize>()
+        );
+        env_override!(
+            self.lock_service.max_lock_depth,
+            "HEARTH_LOCK_MAX_DEPTH",
+            |v: &str| v.parse::<usize>()
+        );
 
         // Logging
-        env_override_infallible!(self.logging.level, "HEARTH_LOG_LEVEL", |v: &str| v.to_string());
-        env_override_infallible!(self.logging.format, "HEARTH_LOG_FORMAT", |v: &str| v.to_string());
-        env_override_infallible!(self.logging.output, "HEARTH_LOG_OUTPUT", |v: &str| v.to_string());
+        env_override_infallible!(self.logging.level, "HEARTH_LOG_LEVEL", |v: &str| v
+            .to_string());
+        env_override_infallible!(self.logging.format, "HEARTH_LOG_FORMAT", |v: &str| v
+            .to_string());
+        env_override_infallible!(self.logging.output, "HEARTH_LOG_OUTPUT", |v: &str| v
+            .to_string());
         env_override_opt_path!(self.logging.file_path, "HEARTH_LOG_FILE");
 
         // Shutdown
-        env_override!(self.shutdown.frontend_drain_timeout, "HEARTH_SHUTDOWN_FRONTEND_DRAIN", |v: &str| v.parse::<u64>());
-        env_override!(self.shutdown.supervisor_worker_drain_timeout, "HEARTH_SHUTDOWN_SUPERVISOR_DRAIN", |v: &str| v.parse::<u64>());
-        env_override!(self.shutdown.worker_request_timeout, "HEARTH_SHUTDOWN_WORKER_TIMEOUT", |v: &str| v.parse::<u64>());
+        env_override!(
+            self.shutdown.frontend_drain_timeout,
+            "HEARTH_SHUTDOWN_FRONTEND_DRAIN",
+            |v: &str| v.parse::<u64>()
+        );
+        env_override!(
+            self.shutdown.supervisor_worker_drain_timeout,
+            "HEARTH_SHUTDOWN_SUPERVISOR_DRAIN",
+            |v: &str| v.parse::<u64>()
+        );
+        env_override!(
+            self.shutdown.worker_request_timeout,
+            "HEARTH_SHUTDOWN_WORKER_TIMEOUT",
+            |v: &str| v.parse::<u64>()
+        );
 
         // Security
-        env_override!(self.security.linux_sandbox, "HEARTH_LINUX_SANDBOX", |v: &str| v.parse::<bool>());
-        env_override!(self.security.openbsd_sandbox, "HEARTH_OPENBSD_SANDBOX", |v: &str| v.parse::<bool>());
-        env_override!(self.security.min_worker_uid, "HEARTH_MIN_WORKER_UID", |v: &str| v.parse::<u32>());
-        env_override!(self.security.max_worker_uid, "HEARTH_MAX_WORKER_UID", |v: &str| v.parse::<u32>());
+        env_override!(
+            self.security.linux_sandbox,
+            "HEARTH_LINUX_SANDBOX",
+            |v: &str| v.parse::<bool>()
+        );
+        env_override!(
+            self.security.openbsd_sandbox,
+            "HEARTH_OPENBSD_SANDBOX",
+            |v: &str| v.parse::<bool>()
+        );
+        env_override!(
+            self.security.min_worker_uid,
+            "HEARTH_MIN_WORKER_UID",
+            |v: &str| v.parse::<u32>()
+        );
+        env_override!(
+            self.security.max_worker_uid,
+            "HEARTH_MAX_WORKER_UID",
+            |v: &str| v.parse::<u32>()
+        );
     }
 
     fn validate(&self) -> Result<(), Error> {
         // Server
-        self.server.listen_addr.parse::<std::net::SocketAddr>()
-            .map_err(|_| Error::Validation(ValidationError::InvalidField {
-                field: "server.listen_addr",
-                reason: "invalid socket address",
-            }))?;
+        self.server
+            .listen_addr
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| {
+                Error::Validation(ValidationError::InvalidField {
+                    field: "server.listen_addr",
+                    reason: "invalid socket address",
+                })
+            })?;
         if self.server.max_body_size == 0 {
             return Err(Error::Validation(ValidationError::InvalidField {
                 field: "server.max_body_size",
@@ -192,13 +286,13 @@ impl Config {
                 reason: "must be positive",
             }));
         }
-        if let Some(max) = self.supervisor.max_workers {
-            if max == 0 {
-                return Err(Error::Validation(ValidationError::InvalidField {
-                    field: "supervisor.max_workers",
-                    reason: "must be positive if set",
-                }));
-            }
+        if let Some(max) = self.supervisor.max_workers
+            && max == 0
+        {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "supervisor.max_workers",
+                reason: "must be positive if set",
+            }));
         }
 
         // Worker
@@ -287,20 +381,6 @@ impl Config {
         }
 
         Ok(())
-    }
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            supervisor: SupervisorConfig::default(),
-            worker: WorkerConfig::default(),
-            lock_service: LockServiceConfig::default(),
-            logging: LoggingConfig::default(),
-            shutdown: ShutdownConfig::default(),
-            security: SecurityConfig::default(),
-        }
     }
 }
 
@@ -442,7 +522,7 @@ impl Default for SecurityConfig {
 // --- Human-readable size deserialization -------------------------------------
 
 mod human_size {
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserializer, Serializer};
     use std::fmt;
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<usize, D::Error>
@@ -486,19 +566,19 @@ mod human_size {
     pub fn parse_human_size(s: &str) -> Result<usize, String> {
         let s = s.trim().to_uppercase();
         let (num_str, unit) = if s.ends_with("KIB") {
-            (&s[..s.len()-3], 1024)
+            (&s[..s.len() - 3], 1024)
         } else if s.ends_with("MIB") {
-            (&s[..s.len()-3], 1024 * 1024)
+            (&s[..s.len() - 3], 1024 * 1024)
         } else if s.ends_with("GIB") {
-            (&s[..s.len()-3], 1024 * 1024 * 1024)
+            (&s[..s.len() - 3], 1024 * 1024 * 1024)
         } else if s.ends_with("KB") {
-            (&s[..s.len()-2], 1000)
+            (&s[..s.len() - 2], 1000)
         } else if s.ends_with("MB") {
-            (&s[..s.len()-2], 1000 * 1000)
+            (&s[..s.len() - 2], 1000 * 1000)
         } else if s.ends_with("GB") {
-            (&s[..s.len()-2], 1000 * 1000 * 1000)
+            (&s[..s.len() - 2], 1000 * 1000 * 1000)
         } else if s.ends_with('B') {
-            (&s[..s.len()-1], 1)
+            (&s[..s.len() - 1], 1)
         } else {
             (s.as_str(), 1)
         };
@@ -520,9 +600,15 @@ mod tests {
 
     #[test]
     fn human_size_parsing() {
-        assert_eq!(human_size::parse_human_size("10MiB").unwrap(), 10 * 1024 * 1024);
+        assert_eq!(
+            human_size::parse_human_size("10MiB").unwrap(),
+            10 * 1024 * 1024
+        );
         assert_eq!(human_size::parse_human_size("10MiB").unwrap(), 10_485_760);
-        assert_eq!(human_size::parse_human_size("1GiB").unwrap(), 1024 * 1024 * 1024);
+        assert_eq!(
+            human_size::parse_human_size("1GiB").unwrap(),
+            1024 * 1024 * 1024
+        );
         assert_eq!(human_size::parse_human_size("1000").unwrap(), 1000);
         assert_eq!(human_size::parse_human_size("512KiB").unwrap(), 512 * 1024);
     }

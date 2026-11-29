@@ -47,7 +47,7 @@ pub struct Lock {
     pub lock_type: LockType,
     pub depth: LockDepth,
     pub owner: LockOwner,
-    pub root: String,           // The locked resource path
+    pub root: String,              // The locked resource path
     pub timeout: Option<Duration>, // None = infinite
     pub created_at: SystemTime,
     pub expires_at: Option<SystemTime>,
@@ -69,14 +69,19 @@ impl Lock {
 
     /// Check if this lock is expired.
     pub fn is_expired(&self) -> bool {
-        self.expires_at.map(|exp| SystemTime::now() >= exp).unwrap_or(false)
+        self.expires_at
+            .map(|exp| SystemTime::now() >= exp)
+            .unwrap_or(false)
     }
 
     /// Check if a path is covered by this lock's depth.
     pub fn covers_path(&self, path: &str) -> bool {
         match self.depth {
             LockDepth::Zero => path == self.root,
-            LockDepth::Infinity => path.starts_with(&self.root) && (path == self.root || path.starts_with(&format!("{}/", self.root))),
+            LockDepth::Infinity => {
+                path.starts_with(&self.root)
+                    && (path == self.root || path.starts_with(&format!("{}/", self.root)))
+            }
         }
     }
 }
@@ -157,23 +162,37 @@ impl LockManager {
         }
 
         // Add the lock
-        locks.entry(root.to_string()).or_default().push(new_lock.clone());
+        locks
+            .entry(root.to_string())
+            .or_default()
+            .push(new_lock.clone());
         Ok(new_lock)
     }
 
     /// Refresh a lock's timeout (RFC 4918 §9.10 LOCK with If header).
-    pub fn refresh_lock(&self, root: &str, token: &LockToken, timeout: Duration) -> Result<Lock, Error> {
+    pub fn refresh_lock(
+        &self,
+        root: &str,
+        token: &LockToken,
+        timeout: Duration,
+    ) -> Result<Lock, Error> {
         let mut locks = self.locks.lock().unwrap();
-        let resource_locks = locks.get_mut(root).ok_or_else(|| {
-            Error::Validation(ValidationError::MissingRequired { field: "lock" })
-        })?;
+        let resource_locks =
+            locks
+                .get_mut(root)
+                .ok_or(Error::Validation(ValidationError::MissingRequired {
+                    field: "lock",
+                }))?;
 
-        let lock = resource_locks.iter_mut().find(|l| l.token == *token).ok_or_else(|| {
-            Error::Validation(ValidationError::InvalidField {
-                field: "lock token",
-                reason: "not found",
-            })
-        })?;
+        let lock = resource_locks
+            .iter_mut()
+            .find(|l| l.token == *token)
+            .ok_or({
+                Error::Validation(ValidationError::InvalidField {
+                    field: "lock token",
+                    reason: "not found",
+                })
+            })?;
 
         lock.timeout = Some(timeout);
         lock.expires_at = Some(SystemTime::now() + timeout);
@@ -183,16 +202,22 @@ impl LockManager {
     /// Delete a lock (RFC 4918 §9.11 UNLOCK).
     pub fn delete_lock(&self, root: &str, token: &LockToken) -> Result<(), Error> {
         let mut locks = self.locks.lock().unwrap();
-        let resource_locks = locks.get_mut(root).ok_or_else(|| {
-            Error::Validation(ValidationError::MissingRequired { field: "lock" })
-        })?;
+        let resource_locks =
+            locks
+                .get_mut(root)
+                .ok_or(Error::Validation(ValidationError::MissingRequired {
+                    field: "lock",
+                }))?;
 
-        let idx = resource_locks.iter().position(|l| l.token == *token).ok_or_else(|| {
-            Error::Validation(ValidationError::InvalidField {
-                field: "lock token",
-                reason: "not found",
-            })
-        })?;
+        let idx = resource_locks
+            .iter()
+            .position(|l| l.token == *token)
+            .ok_or({
+                Error::Validation(ValidationError::InvalidField {
+                    field: "lock token",
+                    reason: "not found",
+                })
+            })?;
 
         resource_locks.remove(idx);
         if resource_locks.is_empty() {
@@ -204,7 +229,10 @@ impl LockManager {
     /// Get all locks on a resource (for lockdiscovery).
     pub fn get_locks(&self, root: &str) -> Vec<Lock> {
         let locks = self.locks.lock().unwrap();
-        locks.get(root).cloned().unwrap_or_default()
+        locks
+            .get(root)
+            .cloned()
+            .unwrap_or_default()
             .into_iter()
             .filter(|l| !l.is_expired())
             .collect()
@@ -214,7 +242,7 @@ impl LockManager {
     pub fn get_locks_covering(&self, path: &str) -> Vec<Lock> {
         let locks = self.locks.lock().unwrap();
         let mut result = Vec::new();
-        for (resource, resource_locks) in locks.iter() {
+        for resource_locks in locks.values() {
             for lock in resource_locks {
                 if !lock.is_expired() && lock.covers_path(path) {
                     result.push(lock.clone());
@@ -225,19 +253,10 @@ impl LockManager {
     }
 
     /// Check if a path is locked in a way that conflicts with the requested access.
-    pub fn check_lock_conflict(
-        &self,
-        path: &str,
-        requested_scope: LockScope,
-    ) -> Option<Lock> {
-        let locks = self.get_locks_covering(path);
-        for lock in locks {
-            if lock.scope == LockScope::Exclusive || requested_scope == LockScope::Exclusive {
-                return Some(lock);
-            }
-            // Shared vs Shared is allowed
-        }
-        None
+    pub fn check_lock_conflict(&self, path: &str, requested_scope: LockScope) -> Option<Lock> {
+        self.get_locks_covering(path).into_iter().find(|lock| {
+            lock.scope == LockScope::Exclusive || requested_scope == LockScope::Exclusive
+        })
     }
 
     /// Clean up expired locks.
@@ -261,7 +280,10 @@ mod uuid {
         pub fn new_v4() -> Self {
             // Simple counter + timestamp for testing; not cryptographically random
             static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
             let cnt = COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
             Uuid((ts << 64) | cnt)
         }
@@ -273,11 +295,22 @@ mod uuid {
             write!(
                 f,
                 "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                bytes[0], bytes[1], bytes[2], bytes[3],
-                bytes[4], bytes[5],
-                bytes[6], bytes[7],
-                bytes[8], bytes[9],
-                bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+                bytes[0],
+                bytes[1],
+                bytes[2],
+                bytes[3],
+                bytes[4],
+                bytes[5],
+                bytes[6],
+                bytes[7],
+                bytes[8],
+                bytes[9],
+                bytes[10],
+                bytes[11],
+                bytes[12],
+                bytes[13],
+                bytes[14],
+                bytes[15]
             )
         }
     }
@@ -295,14 +328,16 @@ mod tests {
     #[test]
     fn create_and_get_lock() {
         let mgr = LockManager::new();
-        let lock = mgr.create_lock(
-            "/file.txt",
-            LockScope::Exclusive,
-            LockType::Write,
-            LockDepth::Zero,
-            owner(),
-            Some(Duration::from_secs(3600)),
-        ).unwrap();
+        let lock = mgr
+            .create_lock(
+                "/file.txt",
+                LockScope::Exclusive,
+                LockType::Write,
+                LockDepth::Zero,
+                owner(),
+                Some(Duration::from_secs(3600)),
+            )
+            .unwrap();
 
         let locks = mgr.get_locks("/file.txt");
         assert_eq!(locks.len(), 1);
@@ -319,16 +354,19 @@ mod tests {
             LockDepth::Zero,
             owner(),
             Some(Duration::from_secs(3600)),
-        ).unwrap();
+        )
+        .unwrap();
 
-        let err = mgr.create_lock(
-            "/file.txt",
-            LockScope::Exclusive,
-            LockType::Write,
-            LockDepth::Zero,
-            owner(),
-            Some(Duration::from_secs(3600)),
-        ).unwrap_err();
+        let err = mgr
+            .create_lock(
+                "/file.txt",
+                LockScope::Exclusive,
+                LockType::Write,
+                LockDepth::Zero,
+                owner(),
+                Some(Duration::from_secs(3600)),
+            )
+            .unwrap_err();
 
         assert!(matches!(err, Error::Validation(_)));
     }
@@ -343,16 +381,19 @@ mod tests {
             LockDepth::Zero,
             owner(),
             Some(Duration::from_secs(3600)),
-        ).unwrap();
+        )
+        .unwrap();
 
-        let lock2 = mgr.create_lock(
-            "/file.txt",
-            LockScope::Shared,
-            LockType::Write,
-            LockDepth::Zero,
-            owner(),
-            Some(Duration::from_secs(3600)),
-        ).unwrap();
+        let _lock2 = mgr
+            .create_lock(
+                "/file.txt",
+                LockScope::Shared,
+                LockType::Write,
+                LockDepth::Zero,
+                owner(),
+                Some(Duration::from_secs(3600)),
+            )
+            .unwrap();
 
         assert_eq!(mgr.get_locks("/file.txt").len(), 2);
     }
@@ -367,16 +408,19 @@ mod tests {
             LockDepth::Zero,
             owner(),
             Some(Duration::from_secs(3600)),
-        ).unwrap();
+        )
+        .unwrap();
 
-        let err = mgr.create_lock(
-            "/file.txt",
-            LockScope::Exclusive,
-            LockType::Write,
-            LockDepth::Zero,
-            owner(),
-            Some(Duration::from_secs(3600)),
-        ).unwrap_err();
+        let err = mgr
+            .create_lock(
+                "/file.txt",
+                LockScope::Exclusive,
+                LockType::Write,
+                LockDepth::Zero,
+                owner(),
+                Some(Duration::from_secs(3600)),
+            )
+            .unwrap_err();
 
         assert!(matches!(err, Error::Validation(_)));
     }
@@ -391,7 +435,8 @@ mod tests {
             LockDepth::Infinity,
             owner(),
             Some(Duration::from_secs(3600)),
-        ).unwrap();
+        )
+        .unwrap();
 
         let conflicts = mgr.check_lock_conflict("/collection/file.txt", LockScope::Exclusive);
         assert!(conflicts.is_some());
@@ -400,14 +445,16 @@ mod tests {
     #[test]
     fn unlock_removes_lock() {
         let mgr = LockManager::new();
-        let lock = mgr.create_lock(
-            "/file.txt",
-            LockScope::Exclusive,
-            LockType::Write,
-            LockDepth::Zero,
-            owner(),
-            Some(Duration::from_secs(3600)),
-        ).unwrap();
+        let lock = mgr
+            .create_lock(
+                "/file.txt",
+                LockScope::Exclusive,
+                LockType::Write,
+                LockDepth::Zero,
+                owner(),
+                Some(Duration::from_secs(3600)),
+            )
+            .unwrap();
 
         mgr.delete_lock("/file.txt", &lock.token).unwrap();
         assert!(mgr.get_locks("/file.txt").is_empty());
@@ -416,17 +463,21 @@ mod tests {
     #[test]
     fn refresh_lock_updates_expiry() {
         let mgr = LockManager::new();
-        let lock = mgr.create_lock(
-            "/file.txt",
-            LockScope::Exclusive,
-            LockType::Write,
-            LockDepth::Zero,
-            owner(),
-            Some(Duration::from_secs(1)),
-        ).unwrap();
+        let lock = mgr
+            .create_lock(
+                "/file.txt",
+                LockScope::Exclusive,
+                LockType::Write,
+                LockDepth::Zero,
+                owner(),
+                Some(Duration::from_secs(1)),
+            )
+            .unwrap();
 
         std::thread::sleep(Duration::from_millis(50));
-        let refreshed = mgr.refresh_lock("/file.txt", &lock.token, Duration::from_secs(3600)).unwrap();
+        let refreshed = mgr
+            .refresh_lock("/file.txt", &lock.token, Duration::from_secs(3600))
+            .unwrap();
         assert!(refreshed.expires_at.is_some());
         assert!(!refreshed.is_expired());
     }
