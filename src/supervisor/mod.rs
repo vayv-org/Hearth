@@ -25,6 +25,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // --- Worker states ----------------------------------------------------------
@@ -572,6 +573,9 @@ pub struct Supervisor {
     worker_root: PathBuf,
     /// Embedded lock service (ADR-0004).
     lock_service: LockService,
+    /// Channels waiting for worker connections to be established.
+    worker_connection_waiters:
+        Mutex<HashMap<PeerUid, Vec<mpsc::Sender<std::os::unix::net::UnixStream>>>>,
 }
 
 use std::sync::Arc;
@@ -594,6 +598,7 @@ impl Supervisor {
             runtime_dir,
             worker_root,
             lock_service,
+            worker_connection_waiters: Mutex::new(HashMap::new()),
         }
     }
 
@@ -882,10 +887,53 @@ impl Supervisor {
         &self.lock_service
     }
 
-    /// Register a worker's IPC connection.
+    /// Register a worker's IPC connection and notify any waiters.
     pub fn register_worker_connection(&self, uid: PeerUid, stream: std::os::unix::net::UnixStream) {
+        // First, notify any waiters
+        let mut waiters = self.worker_connection_waiters.lock().unwrap();
+        if let Some(sender_vec) = waiters.remove(&uid)
+            && let Some(sender) = sender_vec.into_iter().next()
+        {
+            let _ = sender.send(stream);
+            return;
+        }
+        // No waiters, store the connection
         let mut connections = self.worker_connections.lock().unwrap();
         connections.insert(uid, stream);
+    }
+
+    /// Wait for a worker's IPC connection to be established.
+    /// Returns the connection when the worker connects.
+    fn wait_for_worker_connection(
+        &self,
+        uid: PeerUid,
+    ) -> Result<std::os::unix::net::UnixStream, Error> {
+        let (tx, rx) = mpsc::channel();
+        let tx_for_cleanup = tx.clone();
+
+        // Register the waiter
+        {
+            let mut waiters = self.worker_connection_waiters.lock().unwrap();
+            waiters.entry(uid).or_default().push(tx);
+        }
+
+        // Wait for the connection (with timeout)
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(stream) => Ok(stream),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Clean up waiter on timeout
+                let mut waiters = self.worker_connection_waiters.lock().unwrap();
+                if let Some(vec) = waiters.get_mut(&uid) {
+                    vec.retain(|s| !std::ptr::eq(s, &tx_for_cleanup));
+                }
+                Err(Error::Platform(PlatformError::NotSupported(
+                    "worker connection timeout",
+                )))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Platform(
+                PlatformError::NotSupported("worker connection channel closed"),
+            )),
+        }
     }
 
     /// Get a worker's IPC connection if available.
@@ -929,17 +977,23 @@ impl Supervisor {
             };
         }
 
-        // Get the worker's IPC connection
+        // Get the worker's IPC connection, waiting if necessary
         let stream = match self.get_worker_connection(target_uid) {
             Some(s) => s,
             None => {
-                return ForwardResponse {
-                    correlation_id: req.correlation_id,
-                    status: 4, // WorkerCrashed
-                    http_status: 0,
-                    flags: 0,
-                    response_payload: Vec::new(),
-                };
+                // Worker might still be starting up, wait for connection
+                match self.wait_for_worker_connection(target_uid) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return ForwardResponse {
+                            correlation_id: req.correlation_id,
+                            status: 4, // WorkerCrashed
+                            http_status: 0,
+                            flags: 0,
+                            response_payload: Vec::new(),
+                        };
+                    }
+                }
             }
         };
 

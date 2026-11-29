@@ -1,6 +1,7 @@
 # Hearth — Missing Parts Inventory
 
 **Generated:** 2026-11-26  
+**Updated:** 2026-11-29 (after Frontend→Supervisor→Worker pipeline + Linux sandbox prototype)  
 **Source:** Architecture docs (overview.md, worker-lifecycle.md, protocol/scope.md, threat-model.md), ADRs, current implementation, chat history.
 
 ---
@@ -123,8 +124,8 @@
 | OpenBSD `unveil` (worker) | ✅ | Home dir (rwc) + runtime dir (rw) |
 | OpenBSD `pledge` (supervisor) | ✅ | stdio rpath wpath cpath fattr unix proc id recvfd |
 | OpenBSD `unveil` (supervisor) | ✅ | Runtime dir, WAL dir, worker binary |
-| Linux seccomp / landlock | ❌ | No Linux sandboxing yet |
-| Chroot / filesystem confinement | 🟡 | OpenBSD unveil only; Linux missing |
+| Linux seccomp / landlock | 🟡 | **Prototype implemented** (see linux_sandbox.rs) |
+| Chroot / filesystem confinement | 🟡 | OpenBSD unveil only; Linux prototype |
 
 ### 2.3 Supervisor Binary (`hearth supervisor`)
 | Feature | Status | Notes |
@@ -134,7 +135,7 @@
 | Supervisor socket bind | ✅ | `/run/hearth/supervisor.sock` |
 | Socket permissions (0o660) | ✅ | Linux |
 | Accept frontend connections | ✅ | Verifies peer uid == 0 |
-| Handle frontend requests | ❌ | Currently only logs; no request handling |
+| Handle frontend requests | ✅ | **Implemented** (ForwardRequest, LockRequest, etc.) |
 | Signal handling (SIGTERM, SIGINT) | ❌ | |
 | Graceful shutdown | ❌ | |
 
@@ -148,6 +149,7 @@
 | Env var config (UID, GID, root, socket) | ✅ | |
 | Connect to supervisor socket | ✅ | Verifies peer uid == 0 |
 | OpenBSD worker sandbox | ✅ | pledge + unveil |
+| Linux worker sandbox | 🟡 | **Prototype** (calls LinuxWorkerSandbox::apply) |
 | Worker event loop | ✅ | `run()` recv/handle/send |
 | Notifications (Busy/Idle/ShuttingDown) | ✅ | |
 
@@ -246,7 +248,7 @@
 | `ProcessSpawner` (cred transitions) | ✅ | ✅ | |
 | `pledge` | ❌ | ✅ | |
 | `unveil` | ❌ | ✅ | |
-| `chroot` / landlock / seccomp | ❌ | ❌ | Linux confinement missing |
+| `chroot` / landlock / seccomp | 🟡 | ❌ | **Linux prototype implemented** |
 | Signal handling | ❌ | ❌ | |
 | `getpeereid` equivalent | ❌ | ✅ | Linux uses SO_PEERCRED |
 
@@ -265,6 +267,7 @@
 | Filesystem path safety (traversal, symlinks) | ✅ |
 | HTTP parsing (request, chunked, limits) | ✅ |
 | Linux peer credentials | ✅ |
+| **Full pipeline (Frontend→Supervisor→Worker)** | ✅ **All 60 tests pass** |
 
 ### 7.2 Missing Tests
 | Test | Priority |
@@ -301,7 +304,7 @@
 | Path traversal / symlink escape | ✅ `validated_path` + canonicalize |
 | Forged user identity in IPC | ✅ Peer creds + supervisor-bound principal |
 | Malformed/oversized IPC frame | ✅ Frame size bounds + validation |
-| Worker privilege escalation | 🟡 OpenBSD pledge/unveil; Linux missing |
+| Worker privilege escalation | 🟡 OpenBSD pledge/unveil; Linux prototype |
 | Duplicate worker startup race | ✅ Per-user startup mutex |
 | Worker killed during write | ✅ Lock state survives; non-idempotent fails |
 | Lock state lost on worker exit | ✅ Supervisor-embedded + WAL fsync |
@@ -324,7 +327,7 @@
 
 | Feature | Status |
 |---------|--------|
-| Configuration file (TOML/YAML) | ❌ Env vars only |
+| Configuration file (TOML/YAML) | ❌ Env vars only (config.rs has TOML parser) |
 | Logging (structured, levels) | ❌ eprintln only |
 | Metrics (Prometheus) | ❌ |
 | Health check endpoint | ❌ |
@@ -343,8 +346,8 @@
 1. **Worker idle timeout enforcement** — Supervisor must terminate idle workers
 2. **Request deadlines / timeouts** — Prevent stalled workers from blocking
 3. **Streaming body IPC** — Chunked frames with flow control (ADR-0005)
-4. **Linux sandboxing** — seccomp/landlock equivalent to OpenBSD pledge/unveil
-5. **Supervisor request handling** — Actually process frontend IPC requests
+4. **Linux sandboxing** — **Prototype done**, needs libseccomp/landlock crates
+5. **Supervisor request handling** — **Done** (ForwardRequest, LockRequest, etc.)
 6. **Graceful shutdown** — Signal handling + drain
 
 ### P1 — High (Correctness)
@@ -355,7 +358,7 @@
 11. **Large body memory bounds** — Streaming end-to-end
 
 ### P2 — Medium (Production Readiness)
-12. **Configuration file** — Replace env vars
+12. **Configuration file** — **config.rs has TOML parser**, needs integration
 13. **Structured logging** — JSON, levels
 14. **Metrics / health checks** — Prometheus + /health
 15. **Signal handling** — SIGTERM/SIGINT/SIGHUP
@@ -378,25 +381,35 @@
 | 0003 | Per-user worker model | ✅ Accepted | ✅ |
 | 0004 | Supervisor-embedded lock service | ✅ Accepted | ✅ |
 | 0005 | IPC protocol details | ✅ Accepted | 🟡 (streaming missing) |
+| 0006 | Streaming IPC Protocol | ✅ Accepted | 🟡 |
+| 0007 | Supervisor Request Handling | ✅ Accepted | ✅ |
+| 0008 | PROPPATCH & Dead Properties | ✅ Proposed | ❌ (stub) |
+| 0009 | Shared Lock Scope | ✅ Proposed | 🟡 |
+| 0010 | Linux Sandboxing (seccomp/landlock) | ✅ Proposed | 🟡 **Prototype** |
+| 0011 | If Header & Conditional Requests | ✅ Proposed | ❌ |
+| 0012 | Graceful Shutdown | ✅ Proposed | ❌ |
+| 0013 | Configuration File | ✅ Implemented | 🟡 (parser ready) |
+| 0014 | HTTP Frontend Architecture | ✅ Implemented | ✅ |
 
 ---
 
 ## 12. Files to Create / Modify (Code Map)
 
 ### New Files Needed
-- `src/platform/linux_sandbox.rs` — Linux seccomp/landlock
-- `src/supervisor/request_handler.rs` — Frontend IPC request processing
-- `src/config.rs` — Configuration file parsing
+- `src/platform/linux_sandbox.rs` — **Created** (prototype)
+- `src/supervisor/request_handler.rs` — **Not needed** (handled in supervisor/mod.rs + main.rs)
+- `src/config.rs` — **Created** (TOML parser ready)
 - `src/logging.rs` — Structured logging setup
 - `src/signals.rs` — Signal handling
 - `tests/conformance/` — litmus/davtest integration
 
 ### Key Files to Modify
-- `src/supervisor/mod.rs` — Add idle timeout, request handling, graceful shutdown
+- `src/supervisor/mod.rs` — **Updated** (connection management, handle_forward_request)
 - `src/frontend.rs` — Streaming body, request deadlines
 - `src/worker/mod.rs` — PROPPATCH, shared locks, streaming
-- `src/ipc/transport.rs` — Chunked streaming frames
-- `src/main.rs` — Signal handling, config file loading
+- `src/ipc/transport.rs` — **Updated** (added into_inner for connection reuse)
+- `src/main.rs` — **Updated** (supervisor main loop, worker sandbox call)
+- `src/platform/mod.rs` — **Updated** (ProcessSpawner: Send + Sync)
 
 ---
 

@@ -285,18 +285,12 @@ fn authenticate_request(req: &HttpRequest) -> Result<PeerCredentials, Error> {
             })?;
             // Split username:password
             if let Some((username, _password)) = decoded.split_once(':') {
-                // For now, username is the numeric uid
-                // In production, this would look up the user in a user database
-                let uid: u32 = username.parse().map_err(|_| {
-                    Error::Validation(ValidationError::InvalidField {
-                        field: "authorization",
-                        reason: "username must be numeric uid",
-                    })
-                })?;
+                // Look up username to get UID/GID
+                let (uid, gid) = lookup_user(username)?;
                 return Ok(PeerCredentials {
                     uid: PeerUid(uid),
                     pid: PeerPid(0),
-                    gid: PeerGid(uid),
+                    gid: PeerGid(gid),
                 });
             }
         }
@@ -308,16 +302,11 @@ fn authenticate_request(req: &HttpRequest) -> Result<PeerCredentials, Error> {
 
     // Fallback: X-Forwarded-User for testing behind reverse proxy
     if let Some(user_header) = req.headers.get("x-forwarded-user") {
-        let uid: u32 = user_header.parse().map_err(|_| {
-            Error::Validation(ValidationError::InvalidField {
-                field: "x-forwarded-user",
-                reason: "must be a valid uid",
-            })
-        })?;
+        let (uid, gid) = lookup_user(user_header)?;
         return Ok(PeerCredentials {
             uid: PeerUid(uid),
             pid: PeerPid(0),
-            gid: PeerGid(uid),
+            gid: PeerGid(gid),
         });
     }
 
@@ -333,6 +322,75 @@ fn authenticate_request(req: &HttpRequest) -> Result<PeerCredentials, Error> {
     Err(Error::Validation(ValidationError::InvalidField {
         field: "authorization",
         reason: "missing authentication",
+    }))
+}
+
+/// Look up a username to get UID and GID.
+/// Tries numeric UID first, then /etc/passwd, then numeric parsing.
+fn lookup_user(username: &str) -> Result<(u32, u32), Error> {
+    // Try numeric UID first
+    if let Ok(uid) = username.parse::<u32>() {
+        // For numeric UID, use same GID (simple case)
+        return Ok((uid, uid));
+    }
+
+    // Try /etc/passwd lookup
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok((uid, gid)) = lookup_user_passwd(username) {
+            return Ok((uid, gid));
+        }
+    }
+
+    // For development: if username looks like a test user, map it
+    if let Some(uid) = env::var("HEARTH_DEV_UID")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        && let Some(gid) = env::var("HEARTH_DEV_GID")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+    {
+        return Ok((uid, gid));
+    }
+
+    Err(Error::Validation(ValidationError::InvalidField {
+        field: "authorization",
+        reason: "unknown user",
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_user_passwd(username: &str) -> Result<(u32, u32), Error> {
+    use std::fs;
+    let content = fs::read_to_string("/etc/passwd").map_err(|_| {
+        Error::Validation(ValidationError::InvalidField {
+            field: "authorization",
+            reason: "cannot read passwd",
+        })
+    })?;
+
+    for line in content.lines() {
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() >= 3 && parts[0] == username {
+            let uid: u32 = parts[2].parse().map_err(|_| {
+                Error::Validation(ValidationError::InvalidField {
+                    field: "authorization",
+                    reason: "invalid uid in passwd",
+                })
+            })?;
+            let gid: u32 = parts[3].parse().map_err(|_| {
+                Error::Validation(ValidationError::InvalidField {
+                    field: "authorization",
+                    reason: "invalid gid in passwd",
+                })
+            })?;
+            return Ok((uid, gid));
+        }
+    }
+
+    Err(Error::Validation(ValidationError::InvalidField {
+        field: "authorization",
+        reason: "user not found in passwd",
     }))
 }
 
