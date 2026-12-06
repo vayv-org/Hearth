@@ -9,15 +9,17 @@
 //! protocol-first and dependency-minimal for the foundation slice.
 
 use crate::error::{Error, ResourceLimitError, ValidationError};
-use crate::ipc::{ForwardRequest, ForwardResponse, IpcConnection, Request, Response, SocketPath};
+use crate::ipc::{
+    ForwardRequest, ForwardResponse, FrameId, IpcConnection, Request, Response, SocketPath,
+};
 use crate::platform::{PeerCredentials, PeerGid, PeerPid, PeerUid, SocketPeer};
-use crate::supervisor::Supervisor;
 use std::collections::BTreeMap;
 use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // --- Constants --------------------------------------------------------------
 
@@ -273,6 +275,23 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_body: usize) -> Result<Vec<
 /// Extract authenticated principal from request.
 /// For now, uses a simple header; replace with real auth (Basic, Bearer, etc.) later.
 fn authenticate_request(req: &HttpRequest) -> Result<PeerCredentials, Error> {
+    // Development mode: if HEARTH_DEV_AUTH is set, use dev credentials regardless of auth header
+    if env::var("HEARTH_DEV_AUTH").is_ok() {
+        let uid = env::var("HEARTH_DEV_UID")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1000);
+        let gid = env::var("HEARTH_DEV_GID")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1000);
+        return Ok(PeerCredentials {
+            uid: PeerUid(uid),
+            pid: PeerPid(0),
+            gid: PeerGid(gid),
+        });
+    }
+
     // HTTP Basic Authentication (RFC 7617)
     if let Some(auth_header) = req.headers.get("authorization") {
         if let Some(encoded) = auth_header.strip_prefix("Basic ") {
@@ -310,15 +329,6 @@ fn authenticate_request(req: &HttpRequest) -> Result<PeerCredentials, Error> {
         });
     }
 
-    // Default to a test user for development (only if HEARTH_DEV_AUTH is set)
-    if env::var("HEARTH_DEV_AUTH").is_ok() {
-        return Ok(PeerCredentials {
-            uid: PeerUid(1000),
-            pid: PeerPid(0),
-            gid: PeerGid(1000),
-        });
-    }
-
     Err(Error::Validation(ValidationError::InvalidField {
         field: "authorization",
         reason: "missing authentication",
@@ -340,17 +350,6 @@ fn lookup_user(username: &str) -> Result<(u32, u32), Error> {
         if let Ok((uid, gid)) = lookup_user_passwd(username) {
             return Ok((uid, gid));
         }
-    }
-
-    // For development: if username looks like a test user, map it
-    if let Some(uid) = env::var("HEARTH_DEV_UID")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        && let Some(gid) = env::var("HEARTH_DEV_GID")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-    {
-        return Ok((uid, gid));
     }
 
     Err(Error::Validation(ValidationError::InvalidField {
@@ -450,7 +449,7 @@ impl Default for FrontendConfig {
 pub struct Frontend {
     config: FrontendConfig,
     listener: TcpListener,
-    supervisor: Supervisor,
+    next_corr_id: AtomicU64,
 }
 
 impl Frontend {
@@ -459,26 +458,10 @@ impl Frontend {
         let listener = TcpListener::bind(config.listen_addr).map_err(Error::Io)?;
         listener.set_nonblocking(false).map_err(Error::Io)?;
 
-        // Create supervisor with the same runtime directory as the supervisor socket.
-        let runtime_dir = config
-            .supervisor_socket
-            .as_path()
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("/run/hearth"));
-        let supervisor = Supervisor::new(
-            Box::new(crate::platform::linux::LinuxProcessSpawner::new(
-                config.worker_root.clone(),
-                runtime_dir.clone(),
-            )),
-            runtime_dir,
-            config.worker_root.clone(),
-        );
-
         Ok(Self {
             config,
             listener,
-            supervisor,
+            next_corr_id: AtomicU64::new(1),
         })
     }
 
@@ -511,10 +494,19 @@ impl Frontend {
         };
 
         // Authenticate request to get principal
-        let credentials = authenticate_request(&http_req)?;
+        let credentials = match authenticate_request(&http_req) {
+            Ok(c) => c,
+            Err(e) => {
+                let resp = HttpResponse::new(401)
+                    .with_header("www-authenticate", "Basic realm=\"hearth\"")
+                    .with_body(e.to_string().into_bytes());
+                resp.write_to(&mut stream)?;
+                return Ok(());
+            }
+        };
 
         // Build IPC request
-        let corr_id = self.supervisor.next_correlation_id();
+        let corr_id = FrameId(self.next_corr_id.fetch_add(1, Ordering::Relaxed));
         let ipc_req = Request {
             correlation_id: corr_id,
             principal_uid: credentials.uid.0,

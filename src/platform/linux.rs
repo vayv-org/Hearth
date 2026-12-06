@@ -5,11 +5,11 @@
 //!
 //! References:
 //! - getsockopt(2) SO_PEERCRED: https://man7.org/linux/man-pages/man7/unix.7.html
-//! - fork(2): https://man7.org/linux/man-pages/man2/fork.2.html
-//! - setuid(2): https://man7.org/linux/man-pages/man2/setuid.2.html
-//! - setgid(2): https://man7.org/linux/man-pages/man2/setgid.2.html
-//! - initgroups(3): https://man7.org/linux/man-pages/man3/initgroups.3.html
-//! - execve(2): https://man7.org/linux/man-pages/man2/execve.2.html
+//! - fork(2): https://man7.org/linux-2.man-pages/man2/fork.2.html
+//! - setuid(2): https://man7.org/linux-2.man-pages/man2/setuid.2.html
+//! - setgid(2): https://man7.org/linux-2.man-pages/man2/setgid.2.html
+//! - initgroups(3): https://man7.org/linux-2.man-pages/man3/initgroups.3.html
+//! - execve(2): https://man7.org/linux-2.man-pages/man2/execve.2.html
 
 use std::ffi::OsStr;
 use std::os::fd::AsRawFd;
@@ -63,7 +63,7 @@ impl SocketPeer for UnixStream {
 ///
 /// Spawns a worker process under the target OS identity:
 /// 1. fork()
-/// 2. In child: initgroups → setgid → setuid
+/// 2. In child: setgroups → setgid → setuid
 /// 3. In child: apply seccomp + landlock sandbox
 /// 4. In child: execve the worker binary
 /// 5. Parent receives Child handle with pipes for stdin/stdout/stderr
@@ -99,11 +99,16 @@ impl ProcessSpawner for LinuxProcessSpawner {
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .envs(env.iter().copied());
+            .stderr(Stdio::inherit()); // Inherit stderr; parent environment is inherited by default.
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
 
         // Copy values for the 'static closure.
-        let supplementary_gids_owned: Vec<PeerGid> = supplementary_gids.to_vec();
+        let supplementary_gids_owned: Vec<libc::gid_t> = supplementary_gids
+            .iter()
+            .map(|g| g.0 as libc::gid_t)
+            .collect();
         let uid_val = uid.0;
         let gid_val = gid.0;
         let worker_home = self.worker_home.clone();
@@ -115,21 +120,17 @@ impl ProcessSpawner for LinuxProcessSpawner {
         #[cfg(target_os = "linux")]
         unsafe {
             cmd.pre_exec(move || {
-                // 1. Initialize supplementary group access list for the target user.
-                //    This must happen BEFORE setgid/setuid because after setuid
-                //    we lose the privilege to call setgroups/initgroups.
                 let gid_val = gid_val as libc::gid_t;
                 let uid_val = uid_val as libc::uid_t;
 
-                // Build supplementary groups array (primary gid + additional)
+                // 1. Set supplementary groups.
+                //    initgroups() must be called before setresgid/setresuid while
+                //    we still have root privileges. It looks up the user's group
+                //    membership from /etc/group. When supplementary_gids is empty
+                //    we still set the primary gid as the only supplementary group.
                 let mut groups: Vec<libc::gid_t> = vec![gid_val];
-                for sgid in &supplementary_gids_owned {
-                    groups.push(sgid.0 as libc::gid_t);
-                }
-
-                // initgroups sets the supplementary group access list.
-                // It requires root privilege (we have it in the child pre-exec).
-                if libc::initgroups(std::ptr::null(), gid_val) != 0 {
+                groups.extend(supplementary_gids_owned.iter().copied());
+                if libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
 
@@ -144,7 +145,8 @@ impl ProcessSpawner for LinuxProcessSpawner {
                 }
 
                 // 4. Apply sandbox (seccomp + landlock) after privilege drop.
-                //    Must happen after UID/GID drop so landlock rules apply to the worker.
+                //    Must happen after UID/GID drop so landlock rules apply to
+                //    the worker process.
                 crate::platform::linux_sandbox::LinuxWorkerSandbox::apply(
                     &worker_home,
                     &runtime_dir,

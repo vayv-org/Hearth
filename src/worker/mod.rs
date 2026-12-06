@@ -126,7 +126,15 @@ impl Worker {
             _ => Ok(Response::new(corr_id, 501, b"Not Implemented".to_vec())),
         };
 
-        result.unwrap_or_else(|e| Response::new(corr_id, 500, e.to_string().into_bytes()))
+        result.unwrap_or_else(|e| {
+            // File-not-found should be 404, not 500 (WebDAV clients expect it).
+            if let Error::Io(io_err) = &e
+                && io_err.kind() == std::io::ErrorKind::NotFound
+            {
+                return Response::new(corr_id, 404, Vec::new());
+            }
+            Response::new(corr_id, 500, e.to_string().into_bytes())
+        })
     }
 
     // --- Path resolution -----------------------------------------------------

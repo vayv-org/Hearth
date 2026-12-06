@@ -551,6 +551,29 @@ struct StartupLock {
 
 // --- Supervisor -------------------------------------------------------------
 
+/// Resolve a UID to its login name via /etc/passwd.
+/// Falls back to the UID string if the user is not found.
+#[cfg(target_os = "linux")]
+fn username_for_uid(uid: u32) -> String {
+    if let Ok(content) = std::fs::read_to_string("/etc/passwd") {
+        for line in content.lines() {
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() >= 3
+                && let Ok(uid_val) = parts[2].parse::<u32>()
+                && uid_val == uid
+            {
+                return parts[0].to_string();
+            }
+        }
+    }
+    uid.to_string()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn username_for_uid(uid: u32) -> String {
+    uid.to_string()
+}
+
 /// The supervisor: sole owner of worker lifecycle and identity.
 ///
 /// Holds a registry keyed by authenticated principal (OS uid). Frontends ask
@@ -610,11 +633,14 @@ impl Supervisor {
     pub fn get_or_start(&self, credentials: &PeerCredentials) -> Result<WorkerInfo, Error> {
         let uid = credentials.uid;
 
-        // Fast path: worker already exists and can accept work.
+        // Fast path: worker already exists and can accept work (or is starting up).
         let worker_info = {
             let registry = self.workers.lock().unwrap();
             if let Some(info) = registry.get(&uid)
-                && matches!(info.state, WorkerState::Running | WorkerState::Busy)
+                && matches!(
+                    info.state,
+                    WorkerState::Running | WorkerState::Busy | WorkerState::Starting
+                )
             {
                 Some(WorkerInfo {
                     uid: info.uid,
@@ -641,7 +667,10 @@ impl Supervisor {
         let info = {
             let registry = self.workers.lock().unwrap();
             if let Some(info) = registry.get(&uid)
-                && matches!(info.state, WorkerState::Running | WorkerState::Busy)
+                && matches!(
+                    info.state,
+                    WorkerState::Running | WorkerState::Busy | WorkerState::Starting
+                )
             {
                 Some(WorkerInfo {
                     uid: info.uid,
@@ -674,7 +703,11 @@ impl Supervisor {
         };
 
         // Build environment for the worker process.
-        let worker_home = self.worker_root.join(uid.0.to_string());
+        let worker_home = self.worker_root.join(username_for_uid(uid.0));
+
+        // Ensure the worker's home directory exists
+        std::fs::create_dir_all(&worker_home).map_err(Error::Io)?;
+
         let supervisor_sock_path = self.runtime_dir.join("supervisor.sock");
         let uid_str = uid.0.to_string();
         let gid_str = credentials.gid.0.to_string();
@@ -699,7 +732,7 @@ impl Supervisor {
             credentials.gid,
             &[],
             std::path::Path::new("/proc/self/exe"),
-            &[OsStr::new("hearth-worker")],
+            &[OsStr::new("worker")],
             &env,
         ) {
             Ok(_child) => {
@@ -888,7 +921,27 @@ impl Supervisor {
     }
 
     /// Register a worker's IPC connection and notify any waiters.
-    pub fn register_worker_connection(&self, uid: PeerUid, stream: std::os::unix::net::UnixStream) {
+    /// Also drains the initial Busy notification from the worker.
+    pub fn register_worker_connection(
+        &self,
+        uid: PeerUid,
+        mut stream: std::os::unix::net::UnixStream,
+    ) {
+        // First, drain the worker's initial Busy notification.
+        // Use a short read timeout so this doesn't block when called after a
+        // request/response cycle (worker is idle, no pending notification).
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+            .ok();
+        {
+            let mut ipc = crate::ipc::IpcConnection::new(stream);
+            let _ = ipc.recv_frame();
+            // Put the stream back
+            stream = ipc.into_inner();
+        }
+        // Restore blocking reads for subsequent request/response
+        let _ = stream.set_read_timeout(None);
+
         // First, notify any waiters
         let mut waiters = self.worker_connection_waiters.lock().unwrap();
         if let Some(sender_vec) = waiters.remove(&uid)
@@ -915,6 +968,17 @@ impl Supervisor {
         {
             let mut waiters = self.worker_connection_waiters.lock().unwrap();
             waiters.entry(uid).or_default().push(tx);
+        }
+
+        // A connection may have been stored between get_worker_connection()
+        // returning None and registering this waiter. Check once more under
+        // the waiter registration so we don't miss it.
+        if let Some(s) = self.get_worker_connection(uid) {
+            let mut waiters = self.worker_connection_waiters.lock().unwrap();
+            if let Some(vec) = waiters.get_mut(&uid) {
+                vec.retain(|s| !std::ptr::eq(s, &tx_for_cleanup));
+            }
+            return Ok(s);
         }
 
         // Wait for the connection (with timeout)
@@ -1027,7 +1091,10 @@ impl Supervisor {
 
         // Send the request to worker - the request_payload is the raw payload
         // of a Request frame. We construct a proper Frame and send it.
+        // The worker's initial Busy notification was already drained by
+        // `register_worker_connection`, so no drain loop is needed here.
         let mut ipc = crate::ipc::IpcConnection::new(stream);
+
         let request_frame = crate::ipc::Frame {
             version: crate::ipc::PROTOCOL_VERSION,
             kind: crate::ipc::FrameKind(crate::ipc::MessageKind::Request as u8),
@@ -1067,16 +1134,7 @@ impl Supervisor {
         let _ = self.set_idle(target_uid);
 
         // Encode response frame
-        let mut response_payload = Vec::new();
-        if response_frame.encode(&mut response_payload).is_err() {
-            return ForwardResponse {
-                correlation_id: req.correlation_id,
-                status: 5, // ServerError
-                http_status: 0,
-                flags: 0,
-                response_payload: Vec::new(),
-            };
-        }
+        let response_payload = response_frame.payload.clone();
 
         // Extract HTTP status from response if possible
         let http_status = if let Ok(resp) = Response::from_frame(&response_frame) {
@@ -1560,5 +1618,108 @@ mod tests {
         };
         let resp2 = sup.handle_lock(req2);
         assert_eq!(resp2.status_code, 423); // Locked
+    }
+
+    // --- Worker connection management tests ---
+
+    #[test]
+    fn register_worker_connection_stores_when_no_waiter() {
+        use std::os::unix::net::UnixStream;
+
+        let spawner = RecordingSpawner::new();
+        let dir = tempdir().unwrap();
+        let sup = Supervisor::new(
+            Box::new(spawner),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+        );
+
+        let (worker_sock, _supervisor_sock) = UnixStream::pair().expect("socketpair");
+        // Send a Busy notification so the drain in register_worker_connection succeeds
+        let mut ipc = crate::ipc::IpcConnection::new(worker_sock);
+        let frame = crate::ipc::Notification::Busy
+            .into_frame(crate::ipc::FrameId(1))
+            .expect("encode busy");
+        ipc.send_frame(&frame).expect("send busy");
+        let worker_sock = ipc.into_inner();
+
+        let uid = crate::platform::PeerUid(1000);
+        sup.register_worker_connection(uid, worker_sock);
+
+        // Connection should be stored
+        let stored = sup.get_worker_connection(uid);
+        assert!(
+            stored.is_some(),
+            "connection should be stored when no waiter"
+        );
+    }
+
+    #[test]
+    fn register_worker_connection_notifies_waiter() {
+        use std::os::unix::net::UnixStream;
+
+        let spawner = RecordingSpawner::new();
+        let dir = tempdir().unwrap();
+        let sup = Supervisor::new(
+            Box::new(spawner),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+        );
+
+        let uid = crate::platform::PeerUid(1000);
+
+        // Register a waiter first
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut waiters = sup.worker_connection_waiters.lock().unwrap();
+            waiters.entry(uid).or_default().push(tx);
+        }
+
+        // Create a worker connection and send Busy notification
+        let (worker_sock, _supervisor_sock) = UnixStream::pair().expect("socketpair");
+        let mut ipc = crate::ipc::IpcConnection::new(worker_sock);
+        let frame = crate::ipc::Notification::Busy
+            .into_frame(crate::ipc::FrameId(1))
+            .expect("encode busy");
+        ipc.send_frame(&frame).expect("send busy");
+        let worker_sock = ipc.into_inner();
+
+        // Register the connection - should notify the waiter
+        sup.register_worker_connection(uid, worker_sock);
+
+        // Waiter should receive the stream
+        let received = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(received.is_ok(), "waiter should receive the stream");
+    }
+
+    #[test]
+    fn wait_for_worker_connection_finds_stored_connection() {
+        use std::os::unix::net::UnixStream;
+
+        let spawner = RecordingSpawner::new();
+        let dir = tempdir().unwrap();
+        let sup = Supervisor::new(
+            Box::new(spawner),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+        );
+
+        let uid = crate::platform::PeerUid(1000);
+
+        // Store a connection first (simulating worker connecting before waiter registers)
+        let (worker_sock, _supervisor_sock) = UnixStream::pair().expect("socketpair");
+        let mut ipc = crate::ipc::IpcConnection::new(worker_sock);
+        let frame = crate::ipc::Notification::Busy
+            .into_frame(crate::ipc::FrameId(1))
+            .expect("encode busy");
+        ipc.send_frame(&frame).expect("send busy");
+        let worker_sock = ipc.into_inner();
+
+        sup.register_worker_connection(uid, worker_sock);
+
+        // Now wait_for_worker_connection should find the stored connection immediately
+        let result = sup.wait_for_worker_connection(uid);
+        assert!(result.is_ok(), "should find stored connection");
+        let _stream = result.unwrap();
     }
 }

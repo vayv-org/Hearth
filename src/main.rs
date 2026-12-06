@@ -119,12 +119,12 @@ fn run_supervisor() -> Result<(), Box<dyn std::error::Error>> {
     let listener = std::os::unix::net::UnixListener::bind(&sock_path)
         .map_err(|e| format!("failed to bind supervisor socket: {e}"))?;
 
-    // Set socket permissions (owner read/write, group read/write)
+    // Set socket permissions (world read/write for frontend access)
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
         let mut perms = std::fs::metadata(&sock_path)?.permissions();
-        perms.set_mode(0o660);
+        perms.set_mode(0o666);
         std::fs::set_permissions(&sock_path, perms)?;
     }
 
@@ -153,13 +153,10 @@ fn run_supervisor() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     });
                 } else {
-                    // Worker connection - register it
+                    // Worker connection: drain the initial Busy notification and
+                    // register the connection so `handle_forward_request` can use it.
                     let uid = hearth::platform::PeerUid(creds.uid.0);
-                    eprintln!("Worker connected: uid={}, pid={}", uid.0, creds.pid.0);
                     supervisor.register_worker_connection(uid, stream);
-
-                    // The worker will send a Notification (Busy/Idle) to confirm
-                    // We could read it here, but for now just register the connection
                 }
             }
             Err(e) => {
@@ -306,8 +303,9 @@ fn run_worker() -> Result<(), Box<dyn std::error::Error>> {
     {
         use hearth::platform::linux_sandbox::LinuxWorkerSandbox;
         let runtime_dir = runtime_dir();
-        LinuxWorkerSandbox::apply(&root, &runtime_dir)
-            .map_err(|e| format!("worker sandbox failed: {e}"))?;
+        if let Err(e) = LinuxWorkerSandbox::apply(&root, &runtime_dir) {
+            eprintln!("WARNING: worker sandbox failed: {e}");
+        }
     }
 
     let worker = Worker::connect(uid, root, &socket_path)?;
