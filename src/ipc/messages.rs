@@ -60,6 +60,14 @@ pub enum MessageKind {
     ForwardResponse = 16,
     /// Worker lifecycle event notification from supervisor to frontend.
     WorkerEvent = 17,
+    /// Lock conflict check and operation reservation request (Phase 1).
+    LockCheckRequest = 18,
+    /// Lock conflict check and operation reservation response (Phase 1).
+    LockCheckResponse = 19,
+    /// Operation completion / lease release request (Phase 1).
+    OperationCompleteRequest = 20,
+    /// Operation completion / lease release response (Phase 1).
+    OperationCompleteResponse = 21,
 }
 
 impl From<MessageKind> for FrameKind {
@@ -90,6 +98,10 @@ impl TryFrom<FrameKind> for MessageKind {
             15 => Ok(MessageKind::ForwardRequest),
             16 => Ok(MessageKind::ForwardResponse),
             17 => Ok(MessageKind::WorkerEvent),
+            18 => Ok(MessageKind::LockCheckRequest),
+            19 => Ok(MessageKind::LockCheckResponse),
+            20 => Ok(MessageKind::OperationCompleteRequest),
+            21 => Ok(MessageKind::OperationCompleteResponse),
             _ => Err(Error::Validation(ValidationError::InvalidField {
                 field: "message kind",
                 reason: "unknown IPC message kind",
@@ -383,6 +395,35 @@ impl LockCompatibility {
             (LockScope::Shared, LockScope::Shared) => LockCompatibility::Compatible,
         }
     }
+}
+
+// --- If-header conditions (RFC 4918 §10) ------------------------------------
+
+/// A single condition within an If-List (§10.4.1–10.4.4).
+///
+/// An If-List is a conjunction (AND) of conditions; multiple lists are a
+/// disjunction (OR). State-token submission is independent of whether the
+/// condition evaluates to true (§10.4.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IfCondition {
+    /// State-token condition: the named lock must exist on the resource (§10.4.1).
+    StateToken { token: LockToken },
+    /// ETag match condition: resource ETag must equal this value (§10.4.2).
+    ETagMatch { etag: String },
+    /// ETag no-match condition: resource ETag must not equal this value (§10.4.3).
+    ETagNoMatch { etag: String },
+    /// Negated condition: the inner condition must NOT match.
+    Not { inner: Box<IfCondition> },
+}
+
+/// One If-List: a conjunction of conditions, optionally tagged with a resource URI (§10.4.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IfList {
+    /// Optional resource URI tag. `None` = untagged, applies to the Request-URI.
+    /// `Some(uri)` = tagged, applies to that URI (relevant for COPY/MOVE).
+    pub resource_tag: Option<String>,
+    /// Conditions in this list (AND semantics).
+    pub conditions: Vec<IfCondition>,
 }
 
 // --- Notification -----------------------------------------------------------
@@ -1600,6 +1641,613 @@ fn decode_worker_event(bytes: &[u8]) -> Result<WorkerEvent, Error> {
     Ok(WorkerEvent { uid, event_type })
 }
 
+// --- Lock check and operation completion (Phase 1) --------------------------
+
+/// Lock conflict check and operation reservation request (MessageKind 18).
+///
+/// The worker sends this before performing a filesystem mutation. It carries
+/// the affected paths, requested lock scope, parsed If-header conditions, and
+/// any explicitly submitted lock tokens. The Supervisor validates lock state,
+/// evaluates If-header conditions, and — if authorized — returns an active
+/// lease token that protects the path(s) during the mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockCheckRequest {
+    pub correlation_id: FrameId,
+    pub owner_uid: u32,
+    pub paths: Vec<String>,
+    pub requested_scope: LockScope,
+    pub if_lists: Vec<IfList>,
+    pub submitted_tokens: Vec<LockToken>,
+}
+
+impl LockCheckRequest {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_lock_check_request(&self, &mut payload)?;
+        Frame::new(
+            MessageKind::LockCheckRequest.into(),
+            self.correlation_id,
+            payload,
+        )
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::LockCheckRequest {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected LockCheckRequest",
+            }));
+        }
+        decode_lock_check_request(&frame.payload, frame.correlation_id)
+    }
+}
+
+/// Lock conflict check and operation reservation response (MessageKind 19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockCheckResponse {
+    pub correlation_id: FrameId,
+    pub http_status: u16,
+    pub conflicts: Vec<(String, LockInfo)>,
+    pub lease_token: Vec<u8>,
+    pub lease_timeout_seconds: u64,
+}
+
+impl LockCheckResponse {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_lock_check_response(&self, &mut payload)?;
+        Frame::new(
+            MessageKind::LockCheckResponse.into(),
+            self.correlation_id,
+            payload,
+        )
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::LockCheckResponse {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected LockCheckResponse",
+            }));
+        }
+        decode_lock_check_response(&frame.payload, frame.correlation_id)
+    }
+}
+
+/// Operation completion / lease release request (MessageKind 20).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationCompleteRequest {
+    pub correlation_id: FrameId,
+    pub lease_token: Vec<u8>,
+}
+
+impl OperationCompleteRequest {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_operation_complete_request(&self, &mut payload)?;
+        Frame::new(
+            MessageKind::OperationCompleteRequest.into(),
+            self.correlation_id,
+            payload,
+        )
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::OperationCompleteRequest {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected OperationCompleteRequest",
+            }));
+        }
+        decode_operation_complete_request(&frame.payload, frame.correlation_id)
+    }
+}
+
+/// Operation completion / lease release response (MessageKind 21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationCompleteResponse {
+    pub correlation_id: FrameId,
+    pub http_status: u16,
+}
+
+impl OperationCompleteResponse {
+    pub fn into_frame(self) -> Result<Frame, Error> {
+        let mut payload = Vec::new();
+        encode_operation_complete_response(&self, &mut payload)?;
+        Frame::new(
+            MessageKind::OperationCompleteResponse.into(),
+            self.correlation_id,
+            payload,
+        )
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, Error> {
+        let kind: MessageKind = MessageKind::try_from(frame.kind)?;
+        if kind != MessageKind::OperationCompleteResponse {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "frame kind",
+                reason: "expected OperationCompleteResponse",
+            }));
+        }
+        decode_operation_complete_response(&frame.payload, frame.correlation_id)
+    }
+}
+
+// --- Phase 1 lock check / operation completion limits -----------------------
+
+/// Maximum number of affected paths in a LockCheckRequest (covers COPY/MOVE).
+const MAX_PATH_COUNT: u8 = 8;
+/// Maximum number of If-Lists in a LockCheckRequest.
+const MAX_IF_LIST_COUNT: u8 = 16;
+/// Maximum number of conditions within a single If-List.
+const MAX_CONDITION_COUNT: u8 = 8;
+/// Maximum number of explicitly submitted lock tokens.
+const MAX_SUBMITTED_TOKEN_COUNT: u8 = 8;
+/// Maximum path length in bytes.
+const MAX_PATH_LEN: usize = 4096;
+/// Maximum resource tag length in bytes.
+const MAX_RESOURCE_TAG_LEN: usize = 2048;
+/// Maximum ETag length in bytes.
+const MAX_ETAG_LEN: usize = 256;
+/// Maximum lock token length in bytes.
+const MAX_LOCK_TOKEN_LEN: usize = 256;
+/// Maximum lease token length in bytes.
+const MAX_LEASE_TOKEN_LEN: usize = 256;
+/// Maximum nesting depth for `Not` conditions.
+const MAX_NOT_DEPTH: usize = 8;
+
+// --- Phase 1 lock check / operation completion wire encoding ----------------
+
+fn encode_if_condition(cond: &IfCondition, buf: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
+    if depth > MAX_NOT_DEPTH {
+        return Err(Error::Validation(ValidationError::InvalidField {
+            field: "if condition",
+            reason: "not nesting depth exceeded",
+        }));
+    }
+    match cond {
+        IfCondition::StateToken { token } => {
+            write_u8(buf, 0);
+            write_bytes(buf, token.0.as_bytes());
+        }
+        IfCondition::ETagMatch { etag } => {
+            write_u8(buf, 1);
+            write_bytes(buf, etag.as_bytes());
+        }
+        IfCondition::ETagNoMatch { etag } => {
+            write_u8(buf, 2);
+            write_bytes(buf, etag.as_bytes());
+        }
+        IfCondition::Not { inner } => {
+            write_u8(buf, 3);
+            encode_if_condition(inner, buf, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_if_condition(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<IfCondition, Error> {
+    if depth > MAX_NOT_DEPTH {
+        return Err(Error::Validation(ValidationError::InvalidField {
+            field: "if condition",
+            reason: "not nesting depth exceeded",
+        }));
+    }
+    let cond_type = read_u8(bytes, pos)?;
+    match cond_type {
+        0 => {
+            let b = read_bytes(bytes, pos)?;
+            if b.len() > MAX_LOCK_TOKEN_LEN {
+                return Err(Error::Validation(ValidationError::InvalidField {
+                    field: "lock token",
+                    reason: "exceeds maximum length",
+                }));
+            }
+            let token = String::from_utf8(b).map_err(|_| {
+                Error::Validation(ValidationError::InvalidField {
+                    field: "lock token",
+                    reason: "not valid UTF-8",
+                })
+            })?;
+            Ok(IfCondition::StateToken {
+                token: LockToken(token),
+            })
+        }
+        1 => {
+            let b = read_bytes(bytes, pos)?;
+            if b.len() > MAX_ETAG_LEN {
+                return Err(Error::Validation(ValidationError::InvalidField {
+                    field: "etag",
+                    reason: "exceeds maximum length",
+                }));
+            }
+            let etag = String::from_utf8(b).map_err(|_| {
+                Error::Validation(ValidationError::InvalidField {
+                    field: "etag",
+                    reason: "not valid UTF-8",
+                })
+            })?;
+            Ok(IfCondition::ETagMatch { etag })
+        }
+        2 => {
+            let b = read_bytes(bytes, pos)?;
+            if b.len() > MAX_ETAG_LEN {
+                return Err(Error::Validation(ValidationError::InvalidField {
+                    field: "etag",
+                    reason: "exceeds maximum length",
+                }));
+            }
+            let etag = String::from_utf8(b).map_err(|_| {
+                Error::Validation(ValidationError::InvalidField {
+                    field: "etag",
+                    reason: "not valid UTF-8",
+                })
+            })?;
+            Ok(IfCondition::ETagNoMatch { etag })
+        }
+        3 => {
+            let inner = decode_if_condition(bytes, pos, depth + 1)?;
+            Ok(IfCondition::Not {
+                inner: Box::new(inner),
+            })
+        }
+        _ => Err(Error::Validation(ValidationError::InvalidField {
+            field: "if condition type",
+            reason: "unknown condition type",
+        })),
+    }
+}
+
+fn encode_if_list(list: &IfList, buf: &mut Vec<u8>) -> Result<(), Error> {
+    match &list.resource_tag {
+        Some(tag) => {
+            if tag.len() > MAX_RESOURCE_TAG_LEN {
+                return Err(Error::Validation(ValidationError::InvalidField {
+                    field: "resource tag",
+                    reason: "exceeds maximum length",
+                }));
+            }
+            write_u8(buf, 1);
+            write_bytes(buf, tag.as_bytes());
+        }
+        None => {
+            write_u8(buf, 0);
+        }
+    }
+    if list.conditions.len() > MAX_CONDITION_COUNT as usize {
+        return Err(Error::ResourceLimit(
+            crate::error::ResourceLimitError::FrameTooLarge {
+                actual: list.conditions.len(),
+                max: MAX_CONDITION_COUNT as usize,
+            },
+        ));
+    }
+    write_u8(buf, list.conditions.len() as u8);
+    for cond in &list.conditions {
+        encode_if_condition(cond, buf, 0)?;
+    }
+    Ok(())
+}
+
+fn decode_if_list(bytes: &[u8], pos: &mut usize) -> Result<IfList, Error> {
+    let has_tag = read_u8(bytes, pos)?;
+    let resource_tag = match has_tag {
+        0 => None,
+        1 => {
+            let b = read_bytes(bytes, pos)?;
+            if b.len() > MAX_RESOURCE_TAG_LEN {
+                return Err(Error::Validation(ValidationError::InvalidField {
+                    field: "resource tag",
+                    reason: "exceeds maximum length",
+                }));
+            }
+            Some(String::from_utf8(b).map_err(|_| {
+                Error::Validation(ValidationError::InvalidField {
+                    field: "resource tag",
+                    reason: "not valid UTF-8",
+                })
+            })?)
+        }
+        _ => {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "if list tag flag",
+                reason: "invalid value",
+            }));
+        }
+    };
+    let condition_count = read_u8(bytes, pos)? as usize;
+    if condition_count > MAX_CONDITION_COUNT as usize {
+        return Err(Error::ResourceLimit(
+            crate::error::ResourceLimitError::FrameTooLarge {
+                actual: condition_count,
+                max: MAX_CONDITION_COUNT as usize,
+            },
+        ));
+    }
+    let mut conditions = Vec::with_capacity(condition_count);
+    for _ in 0..condition_count {
+        conditions.push(decode_if_condition(bytes, pos, 0)?);
+    }
+    Ok(IfList {
+        resource_tag,
+        conditions,
+    })
+}
+
+fn encode_lock_check_request(req: &LockCheckRequest, buf: &mut Vec<u8>) -> Result<(), Error> {
+    if req.paths.len() > MAX_PATH_COUNT as usize {
+        return Err(Error::ResourceLimit(
+            crate::error::ResourceLimitError::FrameTooLarge {
+                actual: req.paths.len(),
+                max: MAX_PATH_COUNT as usize,
+            },
+        ));
+    }
+    if req.if_lists.len() > MAX_IF_LIST_COUNT as usize {
+        return Err(Error::ResourceLimit(
+            crate::error::ResourceLimitError::FrameTooLarge {
+                actual: req.if_lists.len(),
+                max: MAX_IF_LIST_COUNT as usize,
+            },
+        ));
+    }
+    if req.submitted_tokens.len() > MAX_SUBMITTED_TOKEN_COUNT as usize {
+        return Err(Error::ResourceLimit(
+            crate::error::ResourceLimitError::FrameTooLarge {
+                actual: req.submitted_tokens.len(),
+                max: MAX_SUBMITTED_TOKEN_COUNT as usize,
+            },
+        ));
+    }
+    write_u64(buf, req.correlation_id.0);
+    write_u32(buf, req.owner_uid);
+    write_u8(buf, req.paths.len() as u8);
+    for path in &req.paths {
+        if path.len() > MAX_PATH_LEN {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "path",
+                reason: "exceeds maximum length",
+            }));
+        }
+        write_bytes(buf, path.as_bytes());
+    }
+    write_u8(buf, req.requested_scope as u8);
+    write_u8(buf, req.if_lists.len() as u8);
+    for list in &req.if_lists {
+        encode_if_list(list, buf)?;
+    }
+    write_u8(buf, req.submitted_tokens.len() as u8);
+    for token in &req.submitted_tokens {
+        if token.0.len() > MAX_LOCK_TOKEN_LEN {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "lock token",
+                reason: "exceeds maximum length",
+            }));
+        }
+        write_bytes(buf, token.0.as_bytes());
+    }
+    Ok(())
+}
+
+fn decode_lock_check_request(
+    bytes: &[u8],
+    correlation_id: FrameId,
+) -> Result<LockCheckRequest, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let owner_uid = read_u32(bytes, &mut pos)?;
+    let path_count = read_u8(bytes, &mut pos)? as usize;
+    if path_count > MAX_PATH_COUNT as usize {
+        return Err(Error::ResourceLimit(
+            crate::error::ResourceLimitError::FrameTooLarge {
+                actual: path_count,
+                max: MAX_PATH_COUNT as usize,
+            },
+        ));
+    }
+    let mut paths = Vec::with_capacity(path_count);
+    for _ in 0..path_count {
+        let b = read_bytes(bytes, &mut pos)?;
+        if b.len() > MAX_PATH_LEN {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "path",
+                reason: "exceeds maximum length",
+            }));
+        }
+        let path = String::from_utf8(b).map_err(|_| {
+            Error::Validation(ValidationError::InvalidField {
+                field: "path",
+                reason: "not valid UTF-8",
+            })
+        })?;
+        paths.push(path);
+    }
+    let requested_scope = LockScope::try_from(read_u8(bytes, &mut pos)?)?;
+    let if_list_count = read_u8(bytes, &mut pos)? as usize;
+    if if_list_count > MAX_IF_LIST_COUNT as usize {
+        return Err(Error::ResourceLimit(
+            crate::error::ResourceLimitError::FrameTooLarge {
+                actual: if_list_count,
+                max: MAX_IF_LIST_COUNT as usize,
+            },
+        ));
+    }
+    let mut if_lists = Vec::with_capacity(if_list_count);
+    for _ in 0..if_list_count {
+        if_lists.push(decode_if_list(bytes, &mut pos)?);
+    }
+    let submitted_token_count = read_u8(bytes, &mut pos)? as usize;
+    if submitted_token_count > MAX_SUBMITTED_TOKEN_COUNT as usize {
+        return Err(Error::ResourceLimit(
+            crate::error::ResourceLimitError::FrameTooLarge {
+                actual: submitted_token_count,
+                max: MAX_SUBMITTED_TOKEN_COUNT as usize,
+            },
+        ));
+    }
+    let mut submitted_tokens = Vec::with_capacity(submitted_token_count);
+    for _ in 0..submitted_token_count {
+        let b = read_bytes(bytes, &mut pos)?;
+        if b.len() > MAX_LOCK_TOKEN_LEN {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "lock token",
+                reason: "exceeds maximum length",
+            }));
+        }
+        let token = String::from_utf8(b).map_err(|_| {
+            Error::Validation(ValidationError::InvalidField {
+                field: "lock token",
+                reason: "not valid UTF-8",
+            })
+        })?;
+        submitted_tokens.push(LockToken(token));
+    }
+    Ok(LockCheckRequest {
+        correlation_id,
+        owner_uid,
+        paths,
+        requested_scope,
+        if_lists,
+        submitted_tokens,
+    })
+}
+
+fn encode_lock_check_response(resp: &LockCheckResponse, buf: &mut Vec<u8>) -> Result<(), Error> {
+    write_u64(buf, resp.correlation_id.0);
+    write_u16(buf, resp.http_status);
+    if resp.conflicts.len() > 255 {
+        return Err(Error::ResourceLimit(
+            crate::error::ResourceLimitError::FrameTooLarge {
+                actual: resp.conflicts.len(),
+                max: 255,
+            },
+        ));
+    }
+    write_u8(buf, resp.conflicts.len() as u8);
+    for (path, lock_info) in &resp.conflicts {
+        if path.len() > MAX_PATH_LEN {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "conflict path",
+                reason: "exceeds maximum length",
+            }));
+        }
+        write_bytes(buf, path.as_bytes());
+        encode_lock_info(buf, lock_info)?;
+    }
+    if resp.lease_token.len() > MAX_LEASE_TOKEN_LEN {
+        return Err(Error::Validation(ValidationError::InvalidField {
+            field: "lease token",
+            reason: "exceeds maximum length",
+        }));
+    }
+    write_bytes(buf, &resp.lease_token);
+    write_u64(buf, resp.lease_timeout_seconds);
+    Ok(())
+}
+
+fn decode_lock_check_response(
+    bytes: &[u8],
+    correlation_id: FrameId,
+) -> Result<LockCheckResponse, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let http_status = read_u16(bytes, &mut pos)?;
+    let conflict_count = read_u8(bytes, &mut pos)? as usize;
+    let mut conflicts = Vec::with_capacity(conflict_count);
+    for _ in 0..conflict_count {
+        let b = read_bytes(bytes, &mut pos)?;
+        if b.len() > MAX_PATH_LEN {
+            return Err(Error::Validation(ValidationError::InvalidField {
+                field: "conflict path",
+                reason: "exceeds maximum length",
+            }));
+        }
+        let path = String::from_utf8(b).map_err(|_| {
+            Error::Validation(ValidationError::InvalidField {
+                field: "conflict path",
+                reason: "not valid UTF-8",
+            })
+        })?;
+        let lock_info = decode_lock_info(bytes, &mut pos)?;
+        conflicts.push((path, lock_info));
+    }
+    let b = read_bytes(bytes, &mut pos)?;
+    if b.len() > MAX_LEASE_TOKEN_LEN {
+        return Err(Error::Validation(ValidationError::InvalidField {
+            field: "lease token",
+            reason: "exceeds maximum length",
+        }));
+    }
+    let lease_token = b;
+    let lease_timeout_seconds = read_u64(bytes, &mut pos)?;
+    Ok(LockCheckResponse {
+        correlation_id,
+        http_status,
+        conflicts,
+        lease_token,
+        lease_timeout_seconds,
+    })
+}
+
+fn encode_operation_complete_request(
+    req: &OperationCompleteRequest,
+    buf: &mut Vec<u8>,
+) -> Result<(), Error> {
+    if req.lease_token.len() > MAX_LEASE_TOKEN_LEN {
+        return Err(Error::Validation(ValidationError::InvalidField {
+            field: "lease token",
+            reason: "exceeds maximum length",
+        }));
+    }
+    write_u64(buf, req.correlation_id.0);
+    write_bytes(buf, &req.lease_token);
+    Ok(())
+}
+
+fn decode_operation_complete_request(
+    bytes: &[u8],
+    correlation_id: FrameId,
+) -> Result<OperationCompleteRequest, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let b = read_bytes(bytes, &mut pos)?;
+    if b.len() > MAX_LEASE_TOKEN_LEN {
+        return Err(Error::Validation(ValidationError::InvalidField {
+            field: "lease token",
+            reason: "exceeds maximum length",
+        }));
+    }
+    Ok(OperationCompleteRequest {
+        correlation_id,
+        lease_token: b,
+    })
+}
+
+fn encode_operation_complete_response(
+    resp: &OperationCompleteResponse,
+    buf: &mut Vec<u8>,
+) -> Result<(), Error> {
+    write_u64(buf, resp.correlation_id.0);
+    write_u16(buf, resp.http_status);
+    Ok(())
+}
+
+fn decode_operation_complete_response(
+    bytes: &[u8],
+    correlation_id: FrameId,
+) -> Result<OperationCompleteResponse, Error> {
+    let mut pos = 0;
+    let _cid = read_u64(bytes, &mut pos)?;
+    let http_status = read_u16(bytes, &mut pos)?;
+    Ok(OperationCompleteResponse {
+        correlation_id,
+        http_status,
+    })
+}
+
 impl TryFrom<u8> for WorkerEventType {
     type Error = Error;
 
@@ -1716,5 +2364,301 @@ mod tests {
             err,
             Error::ResourceLimit(crate::error::ResourceLimitError::FrameTooLarge { .. })
         ));
+    }
+
+    // --- Phase 1 lock check / operation completion tests ---------------------
+
+    #[test]
+    fn lock_check_request_round_trip_minimal() {
+        let req = LockCheckRequest {
+            correlation_id: FrameId(42),
+            owner_uid: 1000,
+            paths: vec!["/file.txt".to_string()],
+            requested_scope: LockScope::Exclusive,
+            if_lists: Vec::new(),
+            submitted_tokens: Vec::new(),
+        };
+        let frame = req.clone().into_frame().expect("encode");
+        let decoded = LockCheckRequest::from_frame(&frame).expect("decode");
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn lock_check_request_copy_move_two_paths() {
+        let req = LockCheckRequest {
+            correlation_id: FrameId(7),
+            owner_uid: 1000,
+            paths: vec!["/source.txt".to_string(), "/dest.txt".to_string()],
+            requested_scope: LockScope::Exclusive,
+            if_lists: Vec::new(),
+            submitted_tokens: Vec::new(),
+        };
+        let frame = req.clone().into_frame().expect("encode");
+        let decoded = LockCheckRequest::from_frame(&frame).expect("decode");
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn lock_check_request_shared_scope() {
+        let req = LockCheckRequest {
+            correlation_id: FrameId(1),
+            owner_uid: 1000,
+            paths: vec!["/collection".to_string()],
+            requested_scope: LockScope::Shared,
+            if_lists: Vec::new(),
+            submitted_tokens: Vec::new(),
+        };
+        let frame = req.clone().into_frame().expect("encode");
+        let decoded = LockCheckRequest::from_frame(&frame).expect("decode");
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn lock_check_request_tagged_if_list_with_state_token() {
+        let token = LockToken("opaquelocktoken:abc123".to_string());
+        let req = LockCheckRequest {
+            correlation_id: FrameId(3),
+            owner_uid: 1000,
+            paths: vec!["/file.txt".to_string()],
+            requested_scope: LockScope::Exclusive,
+            if_lists: vec![IfList {
+                resource_tag: Some("/file.txt".to_string()),
+                conditions: vec![IfCondition::StateToken {
+                    token: token.clone(),
+                }],
+            }],
+            submitted_tokens: vec![token.clone()],
+        };
+        let frame = req.clone().into_frame().expect("encode");
+        let decoded = LockCheckRequest::from_frame(&frame).expect("decode");
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn lock_check_request_untagged_if_list_with_etag_match() {
+        let req = LockCheckRequest {
+            correlation_id: FrameId(4),
+            owner_uid: 1000,
+            paths: vec!["/file.txt".to_string()],
+            requested_scope: LockScope::Exclusive,
+            if_lists: vec![IfList {
+                resource_tag: None,
+                conditions: vec![IfCondition::ETagMatch {
+                    etag: "\"abc123\"".to_string(),
+                }],
+            }],
+            submitted_tokens: Vec::new(),
+        };
+        let frame = req.clone().into_frame().expect("encode");
+        let decoded = LockCheckRequest::from_frame(&frame).expect("decode");
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn lock_check_request_not_condition() {
+        let token = LockToken("opaquelocktoken:xyz".to_string());
+        let req = LockCheckRequest {
+            correlation_id: FrameId(5),
+            owner_uid: 1000,
+            paths: vec!["/file.txt".to_string()],
+            requested_scope: LockScope::Exclusive,
+            if_lists: vec![IfList {
+                resource_tag: None,
+                conditions: vec![IfCondition::Not {
+                    inner: Box::new(IfCondition::StateToken { token }),
+                }],
+            }],
+            submitted_tokens: Vec::new(),
+        };
+        let frame = req.clone().into_frame().expect("encode");
+        let decoded = LockCheckRequest::from_frame(&frame).expect("decode");
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn lock_check_request_multiple_if_lists_or_semantics() {
+        let token = LockToken("opaquelocktoken:tok1".to_string());
+        let req = LockCheckRequest {
+            correlation_id: FrameId(6),
+            owner_uid: 1000,
+            paths: vec!["/file.txt".to_string()],
+            requested_scope: LockScope::Exclusive,
+            if_lists: vec![
+                IfList {
+                    resource_tag: None,
+                    conditions: vec![IfCondition::StateToken {
+                        token: token.clone(),
+                    }],
+                },
+                IfList {
+                    resource_tag: None,
+                    conditions: vec![IfCondition::ETagMatch {
+                        etag: "\"etag\"".to_string(),
+                    }],
+                },
+            ],
+            submitted_tokens: vec![token],
+        };
+        let frame = req.clone().into_frame().expect("encode");
+        let decoded = LockCheckRequest::from_frame(&frame).expect("decode");
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn lock_check_response_round_trip_with_conflicts() {
+        let lock_info = LockInfo {
+            token: LockToken("opaquelocktoken:existing".to_string()),
+            owner_uid: 1001,
+            lock_type: LockType::Write,
+            lock_scope: LockScope::Exclusive,
+            depth: LockDepth::Zero,
+            path: "/file.txt".to_string(),
+            timeout_seconds: 3600,
+            created_at: 1000,
+            lock_root: "/file.txt".to_string(),
+        };
+        let resp = LockCheckResponse {
+            correlation_id: FrameId(9),
+            http_status: 423,
+            conflicts: vec![("/file.txt".to_string(), lock_info.clone())],
+            lease_token: vec![1, 2, 3, 4],
+            lease_timeout_seconds: 30,
+        };
+        let frame = resp.clone().into_frame().expect("encode");
+        let decoded = LockCheckResponse::from_frame(&frame).expect("decode");
+        assert_eq!(decoded, resp);
+    }
+
+    #[test]
+    fn lock_check_response_round_trip_no_conflicts() {
+        let resp = LockCheckResponse {
+            correlation_id: FrameId(9),
+            http_status: 200,
+            conflicts: Vec::new(),
+            lease_token: vec![9, 8, 7, 6, 5],
+            lease_timeout_seconds: 60,
+        };
+        let frame = resp.clone().into_frame().expect("encode");
+        let decoded = LockCheckResponse::from_frame(&frame).expect("decode");
+        assert_eq!(decoded, resp);
+    }
+
+    #[test]
+    fn operation_complete_request_round_trip() {
+        let req = OperationCompleteRequest {
+            correlation_id: FrameId(10),
+            lease_token: vec![42; 32],
+        };
+        let frame = req.clone().into_frame().expect("encode");
+        let decoded = OperationCompleteRequest::from_frame(&frame).expect("decode");
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn operation_complete_response_round_trip() {
+        let resp = OperationCompleteResponse {
+            correlation_id: FrameId(10),
+            http_status: 200,
+        };
+        let frame = resp.clone().into_frame().expect("encode");
+        let decoded = OperationCompleteResponse::from_frame(&frame).expect("decode");
+        assert_eq!(decoded, resp);
+    }
+
+    #[test]
+    fn lock_check_request_rejects_too_many_paths() {
+        let mut payload = Vec::new();
+        write_u64(&mut payload, 1);
+        write_u32(&mut payload, 1000);
+        write_u8(&mut payload, MAX_PATH_COUNT + 1); // too many paths
+        for _ in 0..MAX_PATH_COUNT + 1 {
+            write_bytes(&mut payload, b"/file.txt");
+        }
+        write_u8(&mut payload, LockScope::Exclusive as u8);
+        write_u8(&mut payload, 0); // no if_lists
+        write_u8(&mut payload, 0); // no submitted tokens
+
+        let frame =
+            Frame::new(MessageKind::LockCheckRequest.into(), FrameId(1), payload).expect("frame");
+        let err = LockCheckRequest::from_frame(&frame).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::ResourceLimit(crate::error::ResourceLimitError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn lock_check_request_rejects_too_many_if_lists() {
+        let mut payload = Vec::new();
+        write_u64(&mut payload, 1);
+        write_u32(&mut payload, 1000);
+        write_u8(&mut payload, 1); // one path
+        write_bytes(&mut payload, b"/file.txt");
+        write_u8(&mut payload, LockScope::Exclusive as u8);
+        write_u8(&mut payload, MAX_IF_LIST_COUNT + 1); // too many if_lists
+
+        let frame =
+            Frame::new(MessageKind::LockCheckRequest.into(), FrameId(1), payload).expect("frame");
+        let err = LockCheckRequest::from_frame(&frame).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::ResourceLimit(crate::error::ResourceLimitError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn lock_check_request_rejects_unknown_condition_type() {
+        let mut payload = Vec::new();
+        write_u64(&mut payload, 1);
+        write_u32(&mut payload, 1000);
+        write_u8(&mut payload, 1); // one path
+        write_bytes(&mut payload, b"/file.txt");
+        write_u8(&mut payload, LockScope::Exclusive as u8);
+        write_u8(&mut payload, 1); // one if_list
+        write_u8(&mut payload, 0); // no resource tag
+        write_u8(&mut payload, 1); // one condition
+        write_u8(&mut payload, 99); // unknown condition type
+        write_u8(&mut payload, 0); // no submitted tokens
+
+        let frame =
+            Frame::new(MessageKind::LockCheckRequest.into(), FrameId(1), payload).expect("frame");
+        let err = LockCheckRequest::from_frame(&frame).unwrap_err();
+        assert!(matches!(err, Error::Validation(_)));
+    }
+
+    #[test]
+    fn lock_check_request_rejects_path_over_max_length() {
+        let long_path = "x".repeat(MAX_PATH_LEN + 1);
+        let req = LockCheckRequest {
+            correlation_id: FrameId(1),
+            owner_uid: 1000,
+            paths: vec![long_path],
+            requested_scope: LockScope::Exclusive,
+            if_lists: Vec::new(),
+            submitted_tokens: Vec::new(),
+        };
+        let err = req.into_frame().unwrap_err();
+        assert!(matches!(err, Error::Validation(_)));
+    }
+
+    #[test]
+    fn lock_check_response_rejects_lease_token_over_max_length() {
+        let long_token = vec![0u8; MAX_LEASE_TOKEN_LEN + 1];
+        let resp = LockCheckResponse {
+            correlation_id: FrameId(1),
+            http_status: 200,
+            conflicts: Vec::new(),
+            lease_token: long_token,
+            lease_timeout_seconds: 30,
+        };
+        let err = resp.into_frame().unwrap_err();
+        assert!(matches!(err, Error::Validation(_)));
+    }
+
+    #[test]
+    fn unknown_message_kind_rejected_for_lock_check() {
+        let frame = Frame::new(FrameKind(255), FrameId(1), vec![]).expect("frame");
+        let err = LockCheckRequest::from_frame(&frame).unwrap_err();
+        assert!(matches!(err, Error::Validation(_)));
     }
 }
